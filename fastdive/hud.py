@@ -39,6 +39,13 @@ _THEME = {
         "glow": "#452F0C",
         "label": "执行中",
     },
+    "writing": {
+        "bg": "#0A1219",
+        "border": "#155E75",
+        "accent": "#22D3EE",
+        "glow": "#0E4254",
+        "label": "写作中",
+    },
     "muted": {
         "bg": "#0E1117",
         "border": "#2A3140",
@@ -60,6 +67,13 @@ _THEME = {
         "glow": "#5C3609",
         "label": "待确认",
     },
+    "standby": {
+        "bg": "#0D101B",
+        "border": "#312E81",
+        "accent": "#818CF8",
+        "glow": "#23215E",
+        "label": "按键说话",
+    },
     "stopped": {
         "bg": "#150B0E",
         "border": "#57212B",
@@ -71,19 +85,22 @@ _THEME = {
 
 
 class GlobalHotkeys:
-    """Zero-dependency global hotkeys: Ctrl+Shift+M (mute), Ctrl+Shift+X (stop/resume), Ctrl+Shift+Y (confirm)."""
+    """Zero-dependency global hotkeys: Ctrl+Shift+M (mute), Ctrl+Shift+X (stop/resume), Ctrl+Shift+Y (confirm), and optional PTT hold."""
 
     def __init__(
         self,
         on_toggle_mute: Callable[[], None],
         on_stop: Callable[[], None],
         on_confirm_approve: Callable[[], None] = lambda: None,
+        on_ptt_change: Callable[[bool], None] | None = None,
     ) -> None:
         self._on_toggle_mute = on_toggle_mute
         self._on_stop = on_stop
         self._on_confirm_approve = on_confirm_approve
+        self._on_ptt_change = on_ptt_change
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
+        self._ptt_thread: threading.Thread | None = None
         self._win_tid: int = 0
 
     def start(self) -> None:
@@ -94,6 +111,9 @@ class GlobalHotkeys:
             return
         self._thread = threading.Thread(target=target, name="fastdive-hotkeys", daemon=True)
         self._thread.start()
+        if sys.platform == "win32" and self._on_ptt_change is not None:
+            self._ptt_thread = threading.Thread(target=self._run_win_ptt, name="fastdive-ptt", daemon=True)
+            self._ptt_thread.start()
 
     def stop(self) -> None:
         self._stop_ev.set()
@@ -105,6 +125,24 @@ class GlobalHotkeys:
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
+        if self._ptt_thread is not None:
+            self._ptt_thread.join(timeout=1.0)
+            self._ptt_thread = None
+
+    def _run_win_ptt(self) -> None:
+        """Poll Right Alt (VK_RMENU=0xA5) or Ctrl+Shift+Space hold/release for Push-to-Talk."""
+        user32 = ctypes.windll.user32
+        prev = False
+        while not self._stop_ev.is_set():
+            ralt = bool(user32.GetAsyncKeyState(0xA5) & 0x8000)
+            ctrl = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+            shift = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+            space = bool(user32.GetAsyncKeyState(0x20) & 0x8000)
+            cur = ralt or (ctrl and shift and space)
+            if cur != prev and self._on_ptt_change is not None:
+                self._on_ptt_change(cur)
+                prev = cur
+            time.sleep(0.025)
 
     def _run_win(self) -> None:
         from ctypes import wintypes
@@ -149,6 +187,7 @@ class GlobalHotkeys:
         prev_m = False
         prev_x = False
         prev_y = False
+        prev_ptt = False
         while not self._stop_ev.is_set():
             ctrl = down(59) or down(62)
             shift = down(56) or down(60)
@@ -161,8 +200,14 @@ class GlobalHotkeys:
                 self._on_stop()
             if cur_y and not prev_y:
                 self._on_confirm_approve()
+            if self._on_ptt_change is not None:
+                # Hold Right Option (keycode 61) or Ctrl+Shift+Space (keycode 49) for Push-to-Talk
+                cur_ptt = down(61) or (ctrl and shift and down(49))
+                if cur_ptt != prev_ptt:
+                    self._on_ptt_change(cur_ptt)
+                    prev_ptt = cur_ptt
             prev_m, prev_x, prev_y = cur_m, cur_x, cur_y
-            time.sleep(0.035)
+            time.sleep(0.025)
 
 
 class HudController:
@@ -177,6 +222,7 @@ class HudController:
         on_confirm_approve: Callable[[], None] = lambda: None,
         on_confirm_reject: Callable[[], None] = lambda: None,
         on_quit: Callable[[], None] = lambda: None,
+        on_ptt_change: Callable[[bool], None] | None = None,
     ) -> None:
         self.enabled = enabled
         self._on_toggle_mute = on_toggle_mute
@@ -187,13 +233,17 @@ class HudController:
         self._proc: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
         self._bounds: tuple[int, int, int, int] | None = None  # (x, y, w, h) in screen coords
-        self._hotkeys = GlobalHotkeys(on_toggle_mute, on_stop, on_confirm_approve) if enabled else None
+        self._hotkeys = (
+            GlobalHotkeys(on_toggle_mute, on_stop, on_confirm_approve, on_ptt_change=on_ptt_change)
+            if (enabled or on_ptt_change is not None)
+            else None
+        )
 
     def start(self) -> None:
-        if not self.enabled:
-            return
         if self._hotkeys is not None:
             self._hotkeys.start()
+        if not self.enabled:
+            return
         try:
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "fastdive.hud"],

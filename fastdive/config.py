@@ -1,24 +1,22 @@
 """FastDive configuration and Bailian Qwen Realtime credentials.
 
-100% compatible with Hawking/galfdesk/qwen_config.py:
-- Reads DASHSCOPE_API_KEY and DASHSCOPE_WORKSPACE_ID from env or .env
-- Optionally falls back to Hawking's Windows DPAPI store (.local/qwen-realtime.dpapi)
+- Reads DASHSCOPE_API_KEY and DASHSCOPE_WORKSPACE_ID from environment variables or .env
 - Builds wss://<workspace>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 MODEL = "qwen3.8-omni-flash-realtime"
+LLM_MODEL = "deepseek-v4.1-flash-1214"
 DOMAIN = ".cn-beijing.maas.aliyuncs.com"
 PATH = "/api-ws/v1/realtime"
+COMPAT_PATH = "/compatible-mode/v1/chat/completions"
 DEFAULT_MAX_EDGE = 1024
 DEFAULT_MAX_JPEG_BYTES = 100_000
 
@@ -38,20 +36,6 @@ def _load_dotenv(paths: tuple[Path, ...]) -> dict[str, str]:
             if k and k not in values:
                 values[k] = v
     return values
-
-
-def _load_dpapi_store(store: Path) -> dict[str, str]:
-    if sys.platform != "win32" or not store.is_file():
-        return {}
-    try:
-        import win32crypt
-
-        raw = store.read_bytes()
-        _, data = win32crypt.CryptUnprotectData(raw, None, None, None, 0)
-        parsed = json.loads(data.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
 
 
 def normalize_workspace_id(value: str) -> str:
@@ -98,7 +82,8 @@ class Config:
     max_moving_ms: int = 320
     change_threshold: float = 0.15  # % of 96x60 thumb pixels changing by >12
     show_grid: bool = True
-    auto_zoom_on_miss: bool = True  # Automatically send 3x local zoom when a click causes no visible change
+    auto_zoom_on_miss: bool = True  # Automatically send 3x local zoom when a click misses or causes only micro-change
+    auto_zoom_micro_pct: float = 1.2  # Max % thumb diff for micro-change auto-zoom (e.g. Excel cell focus shift)
     active_window_zoom: bool = True  # Automatically crop & upscale small active windows/dialogs to 1024px
     # Confirm-Before-Commit gate for irreversible actions (auto-cancels on timeout)
     confirm_enabled: bool = True
@@ -110,16 +95,49 @@ class Config:
     vad_type: str = "server_vad"  # server_vad or semantic_vad
     vad_threshold: float = 0.72
     vad_silence_ms: int = 480
+    # Optional sidecar cloud ASR transcript (OFF by default to avoid extra model cost & dual-model drift)
+    transcript_enabled: bool = False
     asr_model: str = "qwen3-asr-flash-realtime"
+    # Multi-monitor & anti-bystander / anti-noise guards
+    auto_follow_monitor: bool = True
+    ptt_enabled: bool = False  # Push-to-Talk: hold Right Option (macOS) / Right Alt (Win) or Ctrl+Shift+Space
+    noise_gate_enabled: bool = True  # Local 100Hz high-pass + gentle adaptive noise floor gate
+    noise_gate_rms: float = 110.0
     # Optional Bailian video compact mode: "" (omit / server default), "none", or "normal"
     video_compact: str = ""
     dry_run: bool = False
     speak_replies: bool = False
     tts_voice: str = ""  # Optional Bailian realtime voice name (empty = server default, e.g. Tina)
+    # Slow-brain streaming LLM co-processor (long-form writing, code generation, vision-grounded drafting)
+    llm_enabled: bool = True
+    llm_model: str = LLM_MODEL
+    llm_api_key: str = ""  # Optional override; defaults to api_key (same Bailian workspace)
+    llm_base_url: str = ""  # Optional OpenAI-compatible base URL; defaults to Bailian workspace compatible-mode
+    llm_max_tokens: int = 4096
 
     @property
     def endpoint(self) -> str:
         return build_endpoint(self.workspace_id, self.model, self.realtime_url)
+
+    @property
+    def effective_llm_api_key(self) -> str:
+        return (self.llm_api_key or self.api_key).strip()
+
+    @property
+    def llm_endpoint(self) -> str:
+        base = (self.llm_base_url or "").strip().rstrip("/")
+        if base:
+            if base.endswith("/chat/completions"):
+                return base
+            return f"{base}/chat/completions"
+        if self.workspace_id:
+            ws_id = normalize_workspace_id(self.workspace_id)
+            return f"https://{ws_id}{DOMAIN}{COMPAT_PATH}"
+        if self.realtime_url:
+            parsed = urlsplit(self.realtime_url)
+            if parsed.netloc:
+                return f"https://{parsed.netloc}{COMPAT_PATH}"
+        return ""
 
     def validate(self) -> None:
         key = self.api_key.strip()
@@ -130,27 +148,26 @@ class Config:
     @classmethod
     def load(cls, root: Path | None = None, **overrides) -> "Config":
         base = root or Path(__file__).resolve().parent.parent
-        dotenv = _load_dotenv((base / ".env", base.parent / "Hawking" / ".env"))
-        dpapi = _load_dpapi_store(base / ".local" / "qwen-realtime.dpapi")
-        if not dpapi:
-            dpapi = _load_dpapi_store(base.parent / "Hawking" / ".local" / "qwen-realtime.dpapi")
+        dotenv = _load_dotenv((base / ".env",))
 
-        def get(name: str, dpapi_key: str = "", default: str = "") -> str:
-            return (
-                os.environ.get(name)
-                or dotenv.get(name)
-                or (dpapi.get(dpapi_key) if dpapi_key else "")
-                or default
-            ).strip()
+        def get(name: str, default: str = "") -> str:
+            return (os.environ.get(name) or dotenv.get(name) or default).strip()
 
         kwargs = dict(
-            api_key=get("DASHSCOPE_API_KEY", "key"),
-            workspace_id=get("DASHSCOPE_WORKSPACE_ID", "workspace"),
+            api_key=get("DASHSCOPE_API_KEY"),
+            workspace_id=get("DASHSCOPE_WORKSPACE_ID"),
             realtime_url=get("DASHSCOPE_REALTIME_URL"),
             model=get("DASHSCOPE_REALTIME_MODEL", default=MODEL),
             video_compact=get("FASTDIVE_VIDEO_COMPACT"),
             vad_type=get("FASTDIVE_VAD_TYPE", default="server_vad"),
             tts_voice=get("FASTDIVE_VOICE"),
+            transcript_enabled=get("FASTDIVE_TRANSCRIPT", default="0").lower() in ("1", "true", "yes", "on"),
+            ptt_enabled=get("FASTDIVE_PTT", default="0").lower() in ("1", "true", "yes", "on"),
+            noise_gate_enabled=get("FASTDIVE_NOISE_GATE", default="1").lower() not in ("0", "false", "no", "off"),
+            llm_enabled=get("FASTDIVE_LLM_ENABLED", default="1").lower() not in ("0", "false", "no", "off"),
+            llm_model=get("FASTDIVE_LLM_MODEL", default=LLM_MODEL),
+            llm_api_key=get("FASTDIVE_LLM_API_KEY") or get("DEEPSEEK_API_KEY"),
+            llm_base_url=get("FASTDIVE_LLM_BASE_URL") or get("DEEPSEEK_BASE_URL"),
         )
         kwargs.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**kwargs)

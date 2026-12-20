@@ -1,11 +1,11 @@
 """Clean Bailian Qwen3.8-Omni-Flash-Realtime WebSocket wire client.
 
-Preserves the exact protocol contract verified in Hawking/galfdesk/qwen_wire.py:
+Protocol guarantees:
 - No HTTP redirects (never leaks Authorization header)
 - compression=None, max_size=4MB
 - 16kHz s16le mono PCM audio (20ms = 640B chunks)
 - Image commit via silence PCM + input_image_buffer.append + input_audio_buffer.commit
-- Adds true streaming delta iteration (text + tool calls) and response.cancel
+- True streaming delta iteration (text + tool calls) and response.cancel
 """
 
 from __future__ import annotations
@@ -75,7 +75,9 @@ def build_session_config(
         "instructions": instructions,
         "tools": list(tools or ()),
         "turn_detection": build_vad(cfg) if voice else None,
-        "input_audio_transcription": {"model": cfg.asr_model} if voice else None,
+        "input_audio_transcription": (
+            {"model": cfg.asr_model} if (voice and cfg.transcript_enabled and cfg.asr_model) else None
+        ),
     }
     if cfg.video_compact in ("none", "normal"):
         payload["video"] = {"input": {"representation_compact": cfg.video_compact}}
@@ -179,6 +181,16 @@ class RealtimeWire:
             ):
                 # Non-fatal race if server VAD auto-committed, overlapped, or L0 canceled before response.created
                 return {"type": "fastdive.ignored_error", "detail": detail}
+            if any(
+                k in low
+                for k in (
+                    "inappropriate content",
+                    "data inspection",
+                    "content_filter",
+                )
+            ):
+                # Recoverable content moderation false-positive on a frame/utterance: never tear down the WS
+                return {"type": "fastdive.content_filtered", "detail": detail}
             if any(t in low for t in ("quota", "balance", "arrear", "rate limit", "insufficient")):
                 raise WireError(f"百炼额度不足或限流: {detail}")
             if "audio buffer" in low:

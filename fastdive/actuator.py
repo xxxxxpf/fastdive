@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import os
 import subprocess
 import sys
 import time
@@ -425,7 +426,7 @@ class WindowsActuator:
                     entry = self._WIN_APP_ALIASES.get(raw_target.lower())
                     target, keywords = entry if entry else (raw_target, (raw_target.lower(),))
                     if not self._focus_existing_window(keywords):
-                        subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
+                        os.startfile(target)  # type: ignore[attr-defined]
                 time.sleep(0.15)
             elif op == "w":
                 time.sleep(args["ms"] / 1000.0)
@@ -541,10 +542,27 @@ class MacOSActuator:
 
         self._asvc = asvc
         self._cf = cf
+        self._natural_scroll = self._detect_natural_scroll()
         self._takeover_px = takeover_px
         self._last_agent_pos: tuple[float, float] | None = None
         self._last_move_at: float = 0.0
         self._takeover = False
+
+    @staticmethod
+    def _detect_natural_scroll() -> bool:
+        """macOS enables Natural Scrolling by default unless explicitly set to 0/false."""
+        try:
+            out = subprocess.run(
+                ["defaults", "read", "-g", "com.apple.swipescrolldirection"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            ).stdout.strip().lower()
+            if out in ("0", "false", "no"):
+                return False
+        except Exception:
+            pass
+        return True
 
     def _cursor_pos(self) -> tuple[float, float]:
         ev = self._asvc.CGEventCreate(None)
@@ -576,8 +594,8 @@ class MacOSActuator:
         if not ev:
             raise OSError("CGEvent 创建失败（请确认已授予终端辅助功能权限）")
         try:
-            # kCGEventSourceUserData = 42, kCGHIDEventTap = 0, kCGSessionEventTap = 1
-            self._asvc.CGEventSetIntegerValueField(ev, 42, OUR_TAG)
+            # Do NOT set kCGEventSourceUserData (42) on macOS: non-zero userData on NULL-source
+            # synthetic CGEvents causes Safari/WebKit to drop subsequent scroll wheel events!
             self._asvc.CGEventPost(tap, ev)
         finally:
             self._cf.CFRelease(ev)
@@ -593,75 +611,6 @@ class MacOSActuator:
             self._last_agent_pos = self._cursor_pos()
             self._last_move_at = time.monotonic()
 
-    def _focus_existing_window(self, keywords: tuple[str, ...]) -> bool:
-        """Bring an existing visible top-level window matching keywords to foreground."""
-        matched: list[int] = []
-        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, self._wintypes.HWND, self._wintypes.LPARAM)
-
-        def _cb(hwnd: int, _lparam: int) -> bool:
-            if not self._user32.IsWindowVisible(hwnd):
-                return True
-            length = self._user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            self._user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value.lower()
-            if any(kw in title for kw in keywords):
-                matched.append(hwnd)
-                return False
-            return True
-
-        try:
-            self._user32.EnumWindows(enum_proc(_cb), 0)
-            if not matched:
-                return False
-            hwnd = matched[0]
-            if self._user32.IsIconic(hwnd):
-                self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            self._user32.SetForegroundWindow(hwnd)
-            return True
-        except Exception:
-            return False
-
-    def _set_clipboard_win(self, text: str) -> None:
-        """Write UTF-16LE text directly to Windows clipboard via Win32 ctypes (zero deps)."""
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GlobalAlloc.argtypes = [self._wintypes.UINT, ctypes.c_size_t]
-        kernel32.GlobalAlloc.restype = ctypes.c_void_p
-        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-        kernel32.GlobalLock.restype = ctypes.c_void_p
-        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-        kernel32.GlobalUnlock.restype = self._wintypes.BOOL
-        self._user32.OpenClipboard.argtypes = [self._wintypes.HWND]
-        self._user32.OpenClipboard.restype = self._wintypes.BOOL
-        self._user32.SetClipboardData.argtypes = [self._wintypes.UINT, ctypes.c_void_p]
-        self._user32.SetClipboardData.restype = ctypes.c_void_p
-
-        data = (text + "\x00").encode("utf-16-le")
-        for _ in range(5):
-            if self._user32.OpenClipboard(None):
-                break
-            time.sleep(0.01)
-        else:
-            raise OSError("无法打开 Windows 剪贴板")
-        try:
-            self._user32.EmptyClipboard()
-            hmem = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
-            if not hmem:
-                raise OSError("GlobalAlloc 失败")
-            ptr = kernel32.GlobalLock(hmem)
-            if not ptr:
-                raise OSError("GlobalLock 失败")
-            try:
-                ctypes.memmove(ptr, data, len(data))
-            finally:
-                kernel32.GlobalUnlock(hmem)
-            if not self._user32.SetClipboardData(13, hmem):  # CF_UNICODETEXT
-                raise OSError("SetClipboardData 失败")
-        finally:
-            self._user32.CloseClipboard()
-
     def _run_sync(self, action: Action, frame: CapturedFrame | None) -> ExecOutcome:
         if self.user_took_over():
             return ExecOutcome(ok=False, note="检测到用户接管鼠标，已停止", takeover=True)
@@ -672,18 +621,15 @@ class MacOSActuator:
                 self._mouse_event(5, float(px), float(py))  # kCGEventMouseMoved = 5
             elif op == "c":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
-                pt = self._CGPoint(float(px), float(py))
-                self._asvc.CGWarpMouseCursorPosition(pt)
                 self._mouse_event(5, float(px), float(py))
-                self._mouse_event(1, float(px), float(py), 0, 1)  # LeftMouseDown
                 time.sleep(0.012)
+                self._mouse_event(1, float(px), float(py), 0, 1)  # LeftMouseDown
+                time.sleep(0.014)
                 self._mouse_event(2, float(px), float(py), 0, 1)  # LeftMouseUp
             elif op == "dc":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
-                pt = self._CGPoint(float(px), float(py))
-                self._asvc.CGWarpMouseCursorPosition(pt)
                 self._mouse_event(5, float(px), float(py))
-                time.sleep(0.02)
+                time.sleep(0.018)
                 for cs in (1, 2):
                     self._mouse_event(1, float(px), float(py), 0, cs)
                     time.sleep(0.015)
@@ -707,25 +653,26 @@ class MacOSActuator:
             elif op == "s":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
                 pt = self._CGPoint(float(px), float(py))
-                self._asvc.CGWarpMouseCursorPosition(pt)
+                # Never call CGWarpMouseCursorPosition here: macOS suppresses local HID events for 250ms after warp!
                 self._mouse_event(5, float(px), float(py))
+                time.sleep(0.012)
                 dy = int(args["dy"])
                 if dy != 0:
-                    # Pixel-unit smooth pulses posted at kCGSessionEventTap (1):
-                    # avoids Apple Silicon variadic ABI quirks and HID natural-scroll inversion.
-                    # dy > 0 scrolls down (~70px per unit), dy < 0 scrolls up.
+                    # Discrete line-unit mouse wheel (kCGScrollEventUnitLine=1, wheelCount=1, IsContinuous=0):
+                    # On macOS with Natural Scrolling ON (default), positive wheel1 scrolls DOWN (dy > 0),
+                    # negative wheel1 scrolls UP (dy < 0); invert automatically if Natural Scrolling is OFF.
+                    sign = 1 if self._natural_scroll else -1
                     steps = max(2, min(8, abs(dy)))
-                    total_px = -dy * 70
-                    step_px = round(total_px / steps)
-                    if step_px == 0:
-                        step_px = -1 if dy > 0 else 1
+                    lines_per_unit = 4 if abs(dy) >= 4 else 3
+                    total_lines = dy * lines_per_unit * sign
+                    per_step = round(total_lines / steps)
+                    if per_step == 0:
+                        per_step = sign if dy > 0 else -sign
                     for _ in range(steps):
-                        # wheelCount=2 + kCGScrollWheelEventIsContinuous(88)=1 at kCGHIDEventTap(0)
-                        ev = self._asvc.CGEventCreateScrollWheelEvent2(None, 0, 2, step_px, 0, 0)
-                        self._asvc.CGEventSetIntegerValueField(ev, 88, 1)
+                        ev = self._asvc.CGEventCreateScrollWheelEvent2(None, 1, 1, per_step, 0, 0)
                         self._asvc.CGEventSetLocation(ev, pt)
                         self._post(ev, tap=0)
-                        time.sleep(0.012)
+                        time.sleep(0.016)
             elif op == "t":
                 # Unicode UTF-16 injection (supports Chinese & symbols natively)
                 utf16 = args["text"].encode("utf-16-le")

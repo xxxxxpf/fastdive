@@ -1,6 +1,10 @@
 # FastDive
 
-FastDive 是一个面向 macOS 与 Windows 的**超低延迟全双工实时桌面操控引擎**，基于阿里云百炼 `qwen3.8-omni-flash-realtime` 实时多模态 WebSocket 协议构建。整体架构轻量、无重型 UI 框架依赖（核心仅 10 个 Python 模块），能够通过语音或文本实时理解屏幕并直接操控键鼠完成跨应用桌面任务。
+FastDive 是一个面向 macOS 与 Windows 的**超低延迟全双工语音桌面操控引擎**，采用「**快眼主脑 + 慢脑流式写作/代码协处理器**」双脑架构：
+- **快眼实时主脑**：基于阿里云百炼 `qwen3.8-omni-flash-realtime` 实时多模态 WebSocket 协议，端到端完成全双工听觉理解、屏幕视觉感知与键鼠实时操控；
+- **慢脑内容协处理器**：无缝复用同一百炼空间调用 `deepseek-v4.1-flash-1214`，在需要写长文、写代码或总结屏幕内容时后台流式生成，并与桌面窗口切换并行衔接，流式写入编辑器、直接落盘或流式朗读给用户。
+
+整体零重型 UI 框架依赖、纯视觉 + 通用操作系统键鼠操控（不绑定任何特定软件私有插件/API），核心仅 12 个轻量 Python 模块。
 
 ---
 
@@ -8,40 +12,50 @@ FastDive 是一个面向 macOS 与 Windows 的**超低延迟全双工实时桌�
 
 ### 1. 核心特性
 
-- **全双工实时语音交互（`voice`）与文本任务执行（`run`）**
-  - 语音模式下持续采集麦克风音频，支持服务端 VAD 断句、云端实时语音播报（`CloudSpeaker`）与播放回声屏蔽，任务执行中可随时语音插话、改指令或急停。
-  - 同时提供单次文本任务模式（`run`）与端到端链路延迟探针（`probe`），方便调试与性能基准验证。
+- **全双工纯端到端语音交互（`voice` 默认模式）**
+  - 单模型端到端聆听与推理，默认不挂载额外旁路云端 ASR（按需可通过 `--transcript` 开启只读字幕日志用于排错）。
+  - 支持服务端 VAD 断句、随时开口 `<50ms` 语音打断、云端 24kHz 低延迟流式语音播报（`CloudSpeaker`）与回声屏蔽。
+  - 内置多重抗噪与防旁人误触发：本地零依赖 `100Hz` 高通滤波 + 噪底门控（`--no-noise-gate` 可关）、语义级 `ignore` 静默忽略闲聊/视频人声，以及可选的**按键说话模式（`--ptt`）**。
 - **流式逐行 DSL 并发执行**
-  - 模型以极简文本 DSL 输出动作（`c` 单击、`dc` 双击、`rc` 右键、`m` 悬停、`d` 拖拽、`s` 滚动、`t` 输入文本、`k` 快捷键、`open` 启动应用、`done` 完成等），引擎每收到一个换行符即刻执行，支持单轮多步连招，显著压低首动作延迟。
-- **L0 零模型瞬时快路径（`< 10ms`）**
-  - 对高频简单语音指令（如上/下滑、滚到底/顶、撤销、复制、粘贴、全选、刷新、切换标签、回车、取消等）在本地直接命中执行，不消耗云端推理轮次。
+  - 模型以极简行式 DSL 输出指令（`c` 单击、`dc` 双击、`rc` 右键、`m` 悬停、`d` 拖拽、`s` 滚动、`z` 3× 放大、`scr` 切屏、`t` 输入、`p` 剪贴板直贴、`k` 快捷键、`o` 打开应用/网址、`w` 等待、`llm`/`flush`/`read` 双脑协作、`confirm` 确认、`done`/`ignore`/`ask`/`stop` 终结），每收到一个换行符即刻并发执行，支持单轮确定性多步连招。
+- **双脑流式写作、写代码与口头朗读**
+  - **`llm [text|code|screen|think] "要求"`**：`0ms` 后台非阻塞启动 DeepSeek 流式生成；`screen` 模式或提及屏幕内容时自动附带 `1024px` 截图看屏起草，主脑可在生成期间并行打开软件或定位光标。
+  - **`flush` / `flush "路径"`**：面向编辑器按段落实时流式粘贴（带前台窗口焦点变更保护，防止切窗误贴；代码模式自动去围栏整块粘贴防缩进错乱）；指定路径时直接 UTF-8 安全落盘，拦截系统目录与 `.env`/`.ssh` 等敏感路径，覆盖已有非空文件自动触发确认闸门。
+  - **`read` / `read "内容"`**：用于总结网页/讲解内容等无需写入编辑器的场景，将 DeepSeek 生成内容按自然短句直接流式推送给 `CloudSpeaker.speak_long()` 朗读，绝不往只读网页乱贴内容。
 - **ChangeGate 视觉变化门控 + 自适应局部精瞄**
-  - **ChangeGate**：动作执行后以高频轻量缩略图监测屏幕变化，界面稳定后立即抓帧推送，静止时零推帧。
-  - **Auto-Zoom on Miss**：点击类动作若未引起可见画面变化，引擎自动截取目标周围 3× 精细刻度放大图补送给模型进行二次精瞄。
-  - **Active-Window Zoom（`[WindowZoom]`）**：当焦点处于较小窗口或弹窗（如保存对话框）时，自动按原生分辨率裁切并放大至 `1024px` 推送，兼顾清晰度与推理速度。
-- **不可逆操作「执行前确认闸门」**
-  - 对删除文件、清空、发送消息、提交/付款等高危或不可逆动作，先将鼠标悬停到目标位置并弹出待确认状态，等待用户通过**语音（「确认」/「取消」）**、**悬浮胶囊按钮（`✓` / `✗`）**或**全局热键**放行；15 秒超时自动取消（fail-closed），且执行前校验画面偏移（防 TOCTOU 误点）并自动还原原应用焦点。
-- **顶置灵动岛悬浮状态胶囊（HUD）**
-  - 在屏幕顶部实时显示运行状态（监听中 / 思考中 / 执行中 / 待确认 / 已暂停），内置静音、急停/继续、退出按钮。
-  - 胶囊对截屏自动隐身（模型看不见悬浮条），且当 AI 点击目标落入胶囊区域时自动临时穿透，避免误触自身。
-- **长会话无感热重连（Session Handoff）与防死循环守卫**
-  - 在实时会话触及服务端滑窗上限前自动携带任务交接摘要热重连，网络异常断连自动恢复；内置重复动作与 A-B 乒乓死循环拦截机制。
+  - **ChangeGate**：动作执行后以 `25Hz` 轻量 `96×60` 灰度缩略图监测画面变化，稳定后仅编码一次 JPEG 推送，静止时零推帧，视频/动效页面支持早退防卡顿。
+  - **右边缘无遮挡刻度 + 红十字回显**：全局 `0..1000` 辅助网格的 Y 轴数字对齐在画面最右侧（彻底避免遮挡 Excel 行号、IDE 行号与侧边栏），并在下帧叠加红色十字准星标记上步实际落点。
+  - **Auto-Zoom on Miss & Micro-Change**：纯点击动作若未引起画面变化，或仅引起 `≤ 1.2%` 的微小局部变化（如 Excel 切换单元格边框、点击小控件），自动截取落点周围 3× 精细刻度放大图供模型即时核对纠偏（最多连续放大 1 次防隧道视野）。
+  - **Active-Window Zoom（`[WindowZoom]`）**：焦点处于中小型弹窗或对话框时，自动按原生分辨率裁切并放大至 `1024px` 推送。
+- **多显示器自动跟随与显式切屏**
+  - 说话、按键或恢复接管时自动跟随光标/前台窗口所在显示器，始终保持单屏 `1024px` 清晰度；也支持语音切屏（`scr 1 / 2 / next / left / right`）或 `--monitor N` 锁定指定屏幕。
+- **不可逆操作「物理确认闸门」**
+  - 对删除文件、清空废纸篓、覆盖已有文件、发送邮件/消息、付款/提交等不可逆操作，先悬停目标并挂起等待确认（15 秒超时自动取消，绝不默认放行）。
+  - 语音模式下确认闸门**仅接受物理确认**（点击灵动岛 `✓`/`✗` 或按 `Ctrl+Shift+Y` / `Ctrl+Shift+X`），彻底杜绝旁人说话误放行；批准执行前自动校验 TOCTOU 画面偏移（`≥ 8%` 拒执行）并自动还原原应用焦点。
+  - 内置命令注入防护：Windows 端 `o` 指令走 `os.startfile` 不经由 Shell，且 `safety_check` 拦截危险快捷键、高危命令文本与恶意启动参数。
+- **顶置灵动岛悬浮胶囊（HUD）与全局热键**
+  - 独立子进程渲染，对截屏自动隐身（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`），AI 指针落入胶囊范围时自动临时穿透防误点自身。
+- **长会话 0ms 预热热切、断线自愈与本地 Token 用量统计**
+  - 触及服务端滑窗上限前后台预热新连接实现 `0ms` 热切；内容审核误报软跳过、网络瞬断指数退避自愈且不重传旧帧；自动将 Omni / TTS / DeepSeek 的 Token 消耗与缓存命中记录至 `.local/usage.jsonl`。
 
 ### 2. 核心代码结构
 
 ```text
 fastdive/
 ├── fastdive/
-│   ├── cli.py        # 命令行入口（voice / run / probe）、麦克风采集、日志落盘
-│   ├── config.py     # 环境变量与 .env 配置加载、端点构建与运行参数
-│   ├── wire.py       # 百炼 Realtime WebSocket 协议封装与事件流解码
-│   ├── engine.py     # 核心调度引擎（语音/文本主循环、确认闸门、Auto-Zoom、热重连、防循环）
-│   ├── dsl.py        # 流式 DSL 动作解析器、L0 瞬时指令匹配、确认口令匹配
-│   ├── screen.py     # 跨平台抓屏、网格刻度叠加、ChangeGate、局部放大与活动窗口裁切
-│   ├── actuator.py   # macOS (CoreGraphics/AppKit) 与 Windows (Win32) 原生键鼠与焦点控制
-│   ├── speaker.py    # 百炼云端实时语音合成播报与回声窗口判定
-│   └── hud.py        # 跨平台顶置灵动岛悬浮状态条与全局热键（独立子进程）
-└── requirements.txt  # Python 依赖清单
+│   ├── __init__.py   # 包公共导出接口
+│   ├── cli.py        # 命令行入口（voice / probe / usage）、麦克风采集与本地降噪滤波、日志落盘
+│   ├── config.py     # 环境变量与 .env 配置加载、百炼 Realtime 与 LLM 端点构建
+│   ├── wire.py       # 百炼 Realtime WebSocket 协议封装、原子提交与内容审核软处理
+│   ├── engine.py     # 核心全双工语音调度引擎（双脑衔接、确认闸门、Auto-Zoom、热切自愈、防循环）
+│   ├── dsl.py        # 流式行式 DSL 解析器、安全与路径/命令注入校验、用户否定识别
+│   ├── llm.py        # 零依赖 OpenAI-SSE 流式慢脑协处理器（DeepSeek-V4.1-Flash-1214）
+│   ├── screen.py     # 跨平台抓屏、右对齐刻度与红十字叠加、ChangeGate、3× 放大、多屏跟随/切换
+│   ├── actuator.py   # macOS (CoreGraphics/AppKit) 与 Windows (Win32) 原生键鼠、滚动与焦点控制
+│   ├── speaker.py    # 百炼云端 24kHz 流式语音播报、长文分句朗读与 <1ms 语音打断
+│   ├── hud.py        # 跨平台顶置灵动岛悬浮胶囊、智能穿透、全局热键与按键说话监听（独立子进程）
+│   └── usage.py      # 线程安全本地 JSONL Token 用量统计与报表格式化
+└── requirements.txt  # Python 依赖清单（仅 5 个核心依赖）
 ```
 
 ---
@@ -66,7 +80,7 @@ conda activate fastdive
 pip install -r requirements.txt
 ```
 
-> Windows 环境下 `requirements.txt` 会自动安装 `pywin32`；macOS 无需额外原生依赖。
+> 仅依赖 `websockets`、`mss`、`opencv-python-headless`、`numpy`、`sounddevice`（Windows 与 macOS 均无需安装 `pywin32` 或 `pyobjc`）。
 
 ### 3. 配置环境变量（`.env`）
 
@@ -76,23 +90,33 @@ pip install -r requirements.txt
 DASHSCOPE_API_KEY=sk-你的百炼APIKey
 DASHSCOPE_WORKSPACE_ID=你的百炼北京业务空间ID
 
-# 以下为可选项（不填则使用默认值）
-# DASHSCOPE_REALTIME_URL=wss://...       # 如需自定义完整 WebSocket 地址
-# FASTDIVE_VAD_TYPE=server_vad           # server_vad（默认）或 semantic_vad
-# FASTDIVE_VOICE=                        # 云端播报音色名（留空使用服务端默认）
-# FASTDIVE_VIDEO_COMPACT=                # 可选 none / normal
+# 以下均为可选项（不填则使用默认值）
+# DASHSCOPE_REALTIME_URL=wss://...          # 自定义完整 Realtime WebSocket 地址
+# DASHSCOPE_REALTIME_MODEL=qwen3.8-omni-flash-realtime
+# FASTDIVE_VAD_TYPE=server_vad              # server_vad（默认）或 semantic_vad
+# FASTDIVE_VOICE=                           # 云端播报音色名（留空使用服务端默认）
+# FASTDIVE_VIDEO_COMPACT=                   # 可选 none / normal
+# FASTDIVE_PTT=0                            # 设为 1 默认开启按键说话
+# FASTDIVE_TRANSCRIPT=0                     # 设为 1 开启旁路云端 ASR 调试字幕（默认关闭）
+# FASTDIVE_NOISE_GATE=1                     # 设为 0 关闭本地高通滤波与噪底门控
+
+# DeepSeek 慢脑协处理器（默认复用上方百炼 API Key 与同一业务空间，无需额外配置）
+# FASTDIVE_LLM_ENABLED=1                    # 设为 0 关闭双脑写作/写代码
+# FASTDIVE_LLM_MODEL=deepseek-v4.1-flash-1214
+# FASTDIVE_LLM_API_KEY=                     # 如需独立 Key 可单独指定
+# FASTDIVE_LLM_BASE_URL=                    # 如需自定义 OpenAI 兼容接口地址
 ```
 
 ### 4. 系统权限配置
 
-- **macOS**（必须在「系统设置 → 隐私与安全性」中为你运行命令的终端 App 如 Terminal / iTerm / IDE 授权，授权后建议重启终端）：
+- **macOS**（必须在「系统设置 → 隐私与安全性」中为你运行命令的终端 App 如 Terminal / iTerm / VS Code 授权，授权后重启终端）：
   1. **屏幕录制**（用于实时抓屏）
-  2. **辅助功能**（用于发送鼠标点击、滚动、键盘输入及全局热键）
-  3. **麦克风**（语音模式必需）
-  - *音频提示*：如果插着 3.5mm 有线耳机边看视频边测试语音模式，部分有线耳机存在模拟地线串音导致视频人声被麦克风拾入，可在 macOS 声音设置中将「输入」改为 MacBook 内置麦克风、「输出」保持外置耳机。
+  2. **辅助功能**（用于发送鼠标点击、滚动、键盘输入及全局热键/按键说话）
+  3. **麦克风**（语音交互必需）
+  - *音频提示*：部分 3.5mm 有线耳机存在模拟地线串音导致视频人声串入麦克风；如遇此现象，可在 macOS 声音设置中将「输入」设为内置麦克风、「输出」保持耳机，或开启 `--ptt` 按键说话。
 - **Windows**：
   1. 确保系统「隐私与安全性 → 麦克风」允许桌面应用访问。
-  2. 如需操控以管理员身份运行的软件，请使用管理员权限打开终端启动 FastDive。
+  2. 如需操控管理员权限软件，请以管理员身份运行终端启动 FastDive。
 
 ### 5. 启动方式
 
@@ -104,46 +128,52 @@ DASHSCOPE_WORKSPACE_ID=你的百炼北京业务空间ID
 python -m fastdive.cli probe
 ```
 
-#### ② 全双工语音模式（主力使用方式）
+#### ② 全双工语音模式（默认模式，主力使用方式）
 
-启动麦克风实时监听、云端语音播报和顶部灵动岛 HUD：
+统一使用以下命令启动（开启旁路字幕日志以便日志中记录每句语音输入，方便问题反馈与定位）：
 
 ```bash
-python -m fastdive.cli voice
+python -m fastdive.cli voice --transcript
 ```
 
-语音模式快捷键与 HUD 操作：
+语音模式快捷键与灵动岛 HUD 操作：
 
 | 热键 | 灵动岛图标 | 作用 |
 | :--- | :--- | :--- |
 | `Ctrl + Shift + M` | 麦克风图标 | 静音 / 取消静音 |
-| `Ctrl + Shift + X` | 暂停 / 播放图标 | 急停（用户接手）/ 恢复继续；处于「待确认」状态时为**取消动作** |
-| `Ctrl + Shift + Y` | 绿色 `✓`（待确认时出现） | 确认执行高危动作（也可直接语音说「确认」） |
-| — | 右侧 `×` 图标 | 退出 FastDive |
+| `Ctrl + Shift + X` | 停止 `■` / 播放 `▶` | 急停（用户接手）/ 恢复继续；处于「待确认」状态时为**取消动作** |
+| `Ctrl + Shift + Y` | 绿色 `✓`（待确认时出现） | 确认执行高危/不可逆动作（待确认时左侧为 `✓` 确认，右侧为 `✗` 取消） |
+| 按住 `右 Option`（Mac）/ `右 Alt`（Win）或 `Ctrl + Shift + Space` | — | `--ptt` 模式下按住收音、松开发送 |
+| — | 最右侧 `×` 图标 | 退出 FastDive |
 
-#### ③ 单次文本任务模式
+#### ③ 查看本地 API Token 用量统计
+
+每次语音会话结束后会自动在日志末尾打印本次 `[Usage]` 汇总并累计写入 `.local/usage.jsonl`，随时可查看今日、近 7 天及历史累计用量：
 
 ```bash
-# 安全预演（只推理和打印动作，不真正操控键鼠）
-python -m fastdive.cli run --dry-run "打开浏览器搜索今天的天气"
-
-# 真实执行
-python -m fastdive.cli run "打开计算器计算 128 乘 36"
+python -m fastdive.cli usage
+# 指定查看最近 30 天
+python -m fastdive.cli usage --days 30
 ```
 
 #### ④ 常用命令行参数
 
 | 参数 | 说明 |
 | :--- | :--- |
-| `--dry-run` | 仅解析和打印动作，不实际发送键鼠事件 |
-| `--no-hud` | 语音模式下关闭顶置灵动岛悬浮条与全局热键 |
-| `--no-speak` | 语音模式下关闭云端语音播报 |
-| `--speak` | 文本 `run` 模式下也开启云端语音播报 |
-| `--no-grid` | 关闭截图上的 `0..1000` 辅助坐标刻度网格 |
+| `--ptt` | 开启按键说话（按住右 Option / 右 Alt 或 `Ctrl+Shift+Space` 说话，松开后自动提交） |
+| `--transcript` | 开启旁路云端 ASR 字幕日志（默认关闭，仅调试/排错打印 `[You]`，不拦截主脑） |
+| `--dry-run` | 仅推理与打印动作，不实际发送键鼠事件 |
+| `--no-hud` | 关闭顶置灵动岛悬浮状态条与全局热键 |
+| `--no-speak` | 关闭百炼云端语音播报 |
+| `--no-llm` | 关闭 DeepSeek 流式写作/写代码协处理器 |
+| `--no-noise-gate` | 关闭本地 `100Hz` 高通滤波与噪底门控 |
+| `--no-grid` | 关闭截图上的 `0..1000` 视觉坐标刻度网格 |
+| `--monitor N` | 锁定指定显示器编号（`1`=主屏，`2`=副屏；默认自动跟随光标/活动窗口） |
 | `--vad {server_vad,semantic_vad}` | 切换语音活动检测模式（默认 `server_vad`） |
-| `--max-steps N` | 设置 `run` 模式单次任务最大步数（默认 `24`） |
+| `--compact {none,normal}` | 设置百炼视频紧凑聚合模式 |
+| `--days N` | `usage` 模式下展示最近天数（默认 `7`） |
 
-> **日志位置**：每次运行都会实时将带毫秒时间戳的完整日志写入项目根目录的 `last_run.log`（已被 `.gitignore` 忽略）。**注意下次启动会覆盖该文件**，复现到问题后请先保存或复制内容。
+> **日志与用量位置**：每次运行都会实时将带毫秒时间戳的完整日志写入根目录 `last_run.log`（**下次启动会覆盖**，复现到问题后请先保存或复制内容）；Token 用量累计在 `.local/usage.jsonl`。两者均已在 `.gitignore` 中忽略。
 
 ---
 
@@ -152,16 +182,16 @@ python -m fastdive.cli run "打开计算器计算 128 乘 36"
 为了高效定位和同步问题，合作测试期间统一采用 **「一个错误 = 一个独立 Markdown 文件」** 的反馈方式：
 
 - **文件命名建议**：`YYYYMMDD_<平台>_<简短现象>.md`
-  - 示例：`20261220_win_scroll_too_fast.md`、`20261220_mac_confirm_focus_lost.md`
+  - 示例：`20261220_win_scroll_too_fast.md`、`20261220_mac_excel_wrong_row.md`
 - **提交/同步要求**：
   1. 一次反馈只聚焦**一个核心问题**，避免把多个不相关现象混在同一个文档里。
-  2. 必须附带**该错误对应那次完整运行的 `last_run.log`**（从 `[Start]` 到结束/退出，**不要只截取报错的最后几行**），以便还原时间线、坐标、Zoom 触发、VAD 断句和状态机流转。
-  3. 粘贴日志前确认不包含任何真实 API Key（正常日志本身不打印 Key，如自行额外附带配置请先脱敏）。
+  2. 必须附带**该错误对应那次完整运行的 `last_run.log`**（从 `[Start]` 到结束/退出，**不要只截取报错的最后几行**；排错时建议加 `--transcript` 启动，方便日志里对照你说了什么）。
+  3. 粘贴日志前确认不包含任何真实 API Key（正常日志本身不打印 Key，如额外附带配置请先脱敏）。
 
 ### 标准错误反馈模板（直接复制填写）
 
 ````markdown
-# [简明问题标题，例如：macOS Safari 网页向下滑动无响应]
+# [简明问题标题，例如：Windows Excel 复制多行偏移一行]
 
 ## 1. 错误描述
 
@@ -170,10 +200,10 @@ python -m fastdive.cli run "打开计算器计算 128 乘 36"
   - 操作系统：macOS xx.x / Windows 11 23H2
   - 屏幕与缩放：例如 2560×1600，缩放 150%（单屏 / 双屏）
   - Python 版本：例如 3.11.x
-  - 启动命令：`python -m fastdive.cli voice`（如有额外参数请写全）
+  - 启动命令：`python -m fastdive.cli voice --transcript`（如有额外参数请写全）
 - **复现频率**：必现 / 偶现（约 X/Y 次）
-- **目标应用与场景**：例如 Safari 浏览器 B 站首页 / Finder 桌面 / Excel 保存弹窗
-- **复现步骤 / 给出的指令**：
+- **目标应用与场景**：例如 Safari 浏览器 / Excel / VS Code / 微信
+- **复现步骤 / 说出的指令**：
   1. ...
   2. ...
 - **预期行为**：

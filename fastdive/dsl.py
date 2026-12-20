@@ -1,4 +1,4 @@
-"""Ultra-compact streaming line DSL, L0 zero-model instant router, and safety checks.
+"""Ultra-compact streaming line DSL and deterministic safety checks.
 
 Action DSL (3-6 tokens per line, coordinates normalized to 0..1000):
     c X Y             left click at normalized coords
@@ -8,14 +8,19 @@ Action DSL (3-6 tokens per line, coordinates normalized to 0..1000):
     d X1 Y1 X2 Y2     drag
     s X Y DY          scroll at X,Y by DY steps (>0 down, <0 up)
     z X Y             3x local zoom-in around X,Y (returns global-coordinate zoomed view)
+    scr N             switch active monitor (1, 2, next, left, right, primary, secondary)
     t "text"          type single-line literal text
     p "text"          clipboard paste (fast O(1) for long text or multi-row TSV with \t and \n)
     k ctrl+c          press key or shortcut chord
     o "app_or_url"    open local app or http(s) URL directly
     w 200             wait ms (max 2000)
+    llm [mode] "req"  start background streaming LLM (DeepSeek) draft (mode: text|code|think)
+    flush ["path"]    stream-paste active LLM draft into focused editor, or write directly to path
+    read ["text"]     read active LLM summary/intro aloud (or read literal text aloud without pasting)
     say "reply"       show short message without ending
     confirm <act> "q" pause before an irreversible commit and ask user to approve/reject
     done "summary"    task finished (with visible evidence)
+    ignore            silently ignore bystander chatter / background video / unrelated noise
     ask "question"    pause and ask user (missing info or risky confirmation)
     stop "reason"     abort task
 """
@@ -23,10 +28,12 @@ Action DSL (3-6 tokens per line, coordinates normalized to 0..1000):
 from __future__ import annotations
 
 import json
+import os
 import re
-import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 DANGEROUS_KEY_CHORDS = frozenset(
     {
@@ -48,14 +55,36 @@ CONFIRM_REQUIRED_CHORDS = frozenset(
         "cmd+alt+delete",
         "cmd+shift+backspace",
         "cmd+shift+delete",
+        "ctrl+shift+delete",
     }
 )
 
 DANGEROUS_TEXT_RE = re.compile(
     r"(rm\s+-rf|format\s+[a-z]:|del\s+/s|shutdown\s+/|powershell\s+-enc)", re.I
 )
+DANGEROUS_OPEN_CHARS_RE = re.compile(r"[&|;><^`$\r\n]")
+DANGEROUS_OPEN_APPS = frozenset(
+    {
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "wscript",
+        "wscript.exe",
+        "cscript",
+        "cscript.exe",
+        "mshta",
+        "mshta.exe",
+        "regedit",
+        "regedit.exe",
+        "diskpart",
+        "diskpart.exe",
+    }
+)
 
-TERMINAL_OPS = frozenset({"done", "ask", "stop"})
+TERMINAL_OPS = frozenset({"done", "ask", "stop", "ignore"})
 POINTER_OPS = frozenset({"c", "dc", "rc", "m", "d", "s"})
 
 
@@ -185,14 +214,28 @@ def parse_line(raw_line: str) -> Action | None:
         "drag": "d",
         "scroll": "s",
         "zoom": "z",
+        "screen": "scr",
+        "monitor": "scr",
+        "display": "scr",
         "type": "t",
         "paste": "p",
         "key": "k",
         "press": "k",
         "open": "o",
         "wait": "w",
+        "gen": "llm",
+        "ds": "llm",
+        "deepseek": "llm",
+        "llm_paste": "flush",
+        "write_file": "flush",
+        "speak": "read",
+        "read_aloud": "read",
+        "aloud": "read",
         "finish": "done",
         "clarify": "ask",
+        "noop": "ignore",
+        "pass": "ignore",
+        "skip": "ignore",
     }
     op = aliases.get(op, op)
 
@@ -262,6 +305,33 @@ def parse_line(raw_line: str) -> Action | None:
             ms = int(nums[0]) if nums else 200
             return Action("w", {"ms": max(20, min(2000, ms))}, line)
 
+        if op == "scr":
+            target = _unquote(rest).strip().lower() if rest else "next"
+            if target in ("1", "2", "3", "4", "next", "other", "toggle", "primary", "main", "secondary", "sub", "left", "right"):
+                return Action("scr", {"target": target}, f"scr {target}")
+            nums = re.findall(r"\d+", target)
+            if nums:
+                return Action("scr", {"target": nums[0]}, f"scr {nums[0]}")
+            return None
+
+        if op == "ignore":
+            return Action("ignore", {"text": _first_quoted(rest) if rest else ""}, "ignore")
+
+        if op == "llm":
+            return _parse_llm(rest, line)
+
+        if op == "flush":
+            path = _unquote(rest).strip() if rest else ""
+            if path and len(path) > 260:
+                return None
+            return Action("flush", {"path": path}, line)
+
+        if op == "read":
+            text = _unquote_multiline(rest).strip() if rest else ""
+            preview = text.replace("\n", " ")[:40]
+            raw = f'read "{preview}"' if text else "read"
+            return Action("read", {"text": text[:1200]}, raw)
+
         if op in ("say", "done", "ask", "stop"):
             return Action(op, {"text": _first_quoted(rest)}, line)
 
@@ -270,6 +340,23 @@ def parse_line(raw_line: str) -> Action | None:
     except ValueError:
         return None
     return None
+
+
+def _parse_llm(rest: str, raw_line: str) -> Action | None:
+    """Parse `llm [text|code|screen|think] "prompt"` into a background LLM generation Action."""
+    s = rest.strip()
+    if not s:
+        return None
+    mode = "text"
+    m = re.match(r"^(text|code|screen|think)\s+(.+)$", s, re.I)
+    if m:
+        mode = m.group(1).lower()
+        s = m.group(2).strip()
+    prompt = _unquote(s).strip()
+    if not prompt:
+        return None
+    preview = prompt.replace("\n", " ")[:60]
+    return Action("llm", {"mode": mode, "prompt": prompt[:2000]}, f'llm {mode} "{preview}"')
 
 
 def _parse_confirm(rest: str, raw_line: str) -> Action | None:
@@ -384,9 +471,40 @@ class StreamDSLParser:
         if not act:
             return None
         self.emitted += 1
-        if act.is_terminal or act.op == "confirm" or self.emitted >= self.max_actions:
+        if act.is_terminal or act.op in ("confirm", "flush", "read", "scr") or self.emitted >= self.max_actions:
             self.halted = True
         return act
+
+
+_FORBIDDEN_WRITE_PARTS = frozenset({".ssh", ".gnupg", ".aws", ".git"})
+_FORBIDDEN_WRITE_NAMES = frozenset({".env", ".env.local", ".env.production", "authorized_keys", "id_rsa", "id_ed25519"})
+_FORBIDDEN_UNIX_PREFIXES = ("/etc/", "/system/", "/library/", "/usr/", "/bin/", "/sbin/", "/private/etc/")
+_FORBIDDEN_WIN_PREFIXES = ("c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\")
+
+
+def validate_write_path(raw_path: str) -> tuple[Path | None, str | None]:
+    """Resolve and validate a target path for `flush "<path>"` direct file writing."""
+    s = (raw_path or "").strip()
+    if not s:
+        return None, "文件路径为空"
+    try:
+        expanded = Path(os.path.expandvars(os.path.expanduser(s)))
+        resolved = expanded.resolve(strict=False)
+    except Exception as exc:
+        return None, f"无效文件路径: {exc}"
+    if resolved.exists() and resolved.is_dir():
+        return None, f"目标路径是目录而非文件: {resolved}"
+    low_str = str(resolved).lower()
+    if any(low_str.startswith(p) for p in _FORBIDDEN_UNIX_PREFIXES) or any(
+        low_str.startswith(p) for p in _FORBIDDEN_WIN_PREFIXES
+    ):
+        return None, f"禁止写入系统受保护路径: {resolved}"
+    parts_low = {p.lower() for p in resolved.parts}
+    if parts_low & _FORBIDDEN_WRITE_PARTS:
+        return None, f"禁止写入敏感目录: {resolved}"
+    if resolved.name.lower() in _FORBIDDEN_WRITE_NAMES:
+        return None, f"禁止写入敏感配置文件: {resolved.name}"
+    return resolved, None
 
 
 def safety_check(action: Action) -> str | None:
@@ -402,6 +520,26 @@ def safety_check(action: Action) -> str | None:
         text = action.args.get("text", "")
         if DANGEROUS_TEXT_RE.search(text):
             return "检测到高危系统命令文本，已拦截"
+    if action.op == "o":
+        target = (action.args.get("app") or "").strip()
+        if not target:
+            return "打开目标为空"
+        parsed = urlsplit(target)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            if "\r" in target or "\n" in target:
+                return "网址含非法换行符，已拦截"
+        else:
+            if DANGEROUS_OPEN_CHARS_RE.search(target):
+                return f"应用启动参数含危险命令字符，已拦截: {target[:40]}"
+            base_name = Path(target.split()[0].strip("\"'")).name.lower()
+            if base_name in DANGEROUS_OPEN_APPS:
+                return f"禁止通过 o 直接启动系统命令解释器或注册表工具: {base_name}"
+    if action.op == "flush":
+        path = (action.args.get("path") or "").strip()
+        if path:
+            _, err = validate_write_path(path)
+            if err:
+                return err
     return None
 
 
@@ -412,6 +550,8 @@ def confirm_required(action: Action) -> str | None:
     chord = action.args.get("keys", "").lower()
     if chord not in CONFIRM_REQUIRED_CHORDS:
         return None
+    if chord == "ctrl+shift+delete":
+        return "确认清除浏览数据？"
     if "shift" in chord:
         return "确认清空废纸篓？"
     if "option" in chord or "alt" in chord:
@@ -435,6 +575,23 @@ _CONFIRM_REJECT_WORDS = frozenset(
 )
 
 
+_USER_REJECTION_RE = re.compile(
+    r"(并没有|没运行|没有运行|没打开|没有打开|没反应|没有反应|没生效|没有生效|没成功|没有成功|"
+    r"没点到|点偏了|点错了|没关掉|没关闭|没保存|没写进去|没粘贴|没变化|没动|还是没|没起作用|失败了|"
+    r"不对|错了|didn't\s+(?:work|run|open)|did\s+not\s+(?:work|run|open)|not\s+(?:running|open|working)|"
+    r"nothing\s+happened|wrong\s+place|missed\s+it|failed)",
+    re.I,
+)
+
+
+def is_user_rejection(text: str) -> bool:
+    """Detect short user utterances reporting that the previous AI action did not take effect."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 40:
+        return False
+    return bool(_USER_REJECTION_RE.search(raw))
+
+
 def match_confirm_decision(text: str) -> str | None:
     """Match short voice confirmation decisions ONLY while a pending confirm gate is armed.
 
@@ -448,62 +605,4 @@ def match_confirm_decision(text: str) -> str | None:
         return "approve"
     if low in _CONFIRM_REJECT_WORDS:
         return "reject"
-    return None
-
-
-def match_instant(text: str, platform: str | None = None) -> list[Action] | None:
-    """L0 zero-model instant router (<1ms) for unambiguous high-frequency commands."""
-    raw = (text or "").strip()
-    if not raw or len(raw) > 40:
-        return None
-    low = raw.lower().rstrip("。.!！?？")
-    # Multi-step sentences always go to the model
-    if any(sep in low for sep in ("然后", "接着", "并且", "再", " and ", " then ", "，", ",")):
-        return None
-
-    is_mac = (platform or sys.platform) == "darwin"
-    mod = "cmd" if is_mac else "ctrl"
-
-    if low in ("停", "停下", "停止", "别动", "取消", "stop", "cancel"):
-        return [Action("stop", {"text": "用户要求停止"}, "stop")]
-    if low in ("撤销", "撤回", "undo"):
-        return [Action("k", {"keys": f"{mod}+z"}, f"k {mod}+z")]
-    if low in ("复制", "copy"):
-        return [Action("k", {"keys": f"{mod}+c"}, f"k {mod}+c")]
-    if low in ("粘贴", "paste"):
-        return [Action("k", {"keys": f"{mod}+v"}, f"k {mod}+v")]
-    if low in ("全选", "select all"):
-        return [Action("k", {"keys": f"{mod}+a"}, f"k {mod}+a")]
-    if low in ("刷新", "刷新页面", "reload", "refresh"):
-        return [Action("k", {"keys": f"{mod}+r"}, f"k {mod}+r")]
-    if low in ("新标签", "新建标签页", "new tab"):
-        return [Action("k", {"keys": f"{mod}+t"}, f"k {mod}+t")]
-    if low in ("下一个标签", "切到下一个标签", "next tab"):
-        return [Action("k", {"keys": "ctrl+tab"}, "k ctrl+tab")]
-    if low in ("上一个标签", "previous tab", "prev tab"):
-        return [Action("k", {"keys": "ctrl+shift+tab"}, "k ctrl+shift+tab")]
-    if low in ("返回", "后退", "go back", "back"):
-        chord = "cmd+[" if is_mac else "alt+left"
-        return [Action("k", {"keys": chord}, f"k {chord}")]
-    if low in ("前进", "go forward", "forward"):
-        chord = "cmd+]" if is_mac else "alt+right"
-        return [Action("k", {"keys": chord}, f"k {chord}")]
-    if low in (
-        "往下滚", "向下滚", "向下滚动", "下滑", "往下滑", "向下滑", "向下滑动", "往下滑动",
-        "scroll down", "page down",
-    ):
-        return [Action("s", {"x": 500, "y": 500, "dy": 5}, "s 500 500 5")]
-    if low in (
-        "下滑一点", "往下滑一点", "向下滑一点", "往下滚一点", "向下滚一点", "稍微往下滑", "稍微向下滑",
-    ):
-        return [Action("s", {"x": 500, "y": 500, "dy": 2}, "s 500 500 2")]
-    if low in (
-        "往上滚", "向上滚", "向上滚动", "上滑", "往上滑", "向上滑", "向上滑动", "往上滑动",
-        "scroll up", "page up",
-    ):
-        return [Action("s", {"x": 500, "y": 500, "dy": -5}, "s 500 500 -5")]
-    if low in (
-        "上滑一点", "往上滑一点", "向上滑一点", "往上滚一点", "向上滚一点", "稍微往上滑", "稍微向上滑",
-    ):
-        return [Action("s", {"x": 500, "y": 500, "dy": -2}, "s 500 500 -2")]
     return None

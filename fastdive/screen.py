@@ -62,24 +62,7 @@ def changed_percent(a: bytes | None, b: bytes, pixel_tol: int = 12) -> float:
 
 
 class ScreenSource(Protocol):
-    def grab_thumb(self) -> bytes:
-        """Ultra-fast 96x60 grayscale thumbnail only (skips 1024px resize, grid, and JPEG)."""
-        sct = self._sct()
-        mon = sct.monitors[self.monitor_index]
-        raw = sct.grab(mon)
-        try:
-            import cv2
-            import numpy as np
-
-            bgra = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((raw.height, raw.width, 4))
-            gray = cv2.cvtColor(bgra[:, :, :3], cv2.COLOR_BGR2GRAY)
-            return cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).tobytes()
-        except ImportError:
-            from PIL import Image
-
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-            return img.convert("L").resize(THUMB_SIZE, Image.Resampling.BILINEAR).tobytes()
-
+    def grab_thumb(self) -> bytes: ...
     def grab(self, marker: tuple[int, int] | None = None) -> CapturedFrame: ...
     def grab_zoom(
         self, cx_norm: int, cy_norm: int, marker: tuple[int, int] | None = None
@@ -101,6 +84,109 @@ class MssScreen:
         self.max_bytes = max_bytes
         self.show_grid = show_grid
         self._tls = threading.local()
+
+    def _active_monitor(self, sct) -> dict:
+        mons = sct.monitors
+        if len(mons) <= 1:
+            return mons[0]
+        if not (1 <= self.monitor_index < len(mons)):
+            self.monitor_index = 1
+        return mons[self.monitor_index]
+
+    def list_monitors(self) -> list[dict[str, int]]:
+        """Return 1-indexed physical monitor bounds sorted by OS monitor index."""
+        sct = self._sct()
+        mons = sct.monitors
+        if len(mons) <= 1:
+            m = mons[0]
+            return [{"index": 1, "left": int(m["left"]), "top": int(m["top"]), "width": int(m["width"]), "height": int(m["height"])}]
+        return [
+            {
+                "index": i,
+                "left": int(m["left"]),
+                "top": int(m["top"]),
+                "width": int(m["width"]),
+                "height": int(m["height"]),
+            }
+            for i, m in enumerate(mons[1:], start=1)
+        ]
+
+    def monitor_count(self) -> int:
+        return len(self.list_monitors())
+
+    def monitor_tag(self) -> str:
+        """Return compact multi-monitor tag like '[Screen 2/2 右屏]' (empty on single-monitor setups)."""
+        mons = self.list_monitors()
+        if len(mons) <= 1:
+            return ""
+        idx = self.monitor_index if 1 <= self.monitor_index <= len(mons) else 1
+        cur = mons[idx - 1]
+        xs = sorted(m["left"] for m in mons)
+        pos = ""
+        if len(mons) == 2 and xs[0] != xs[1]:
+            pos = " 左屏" if cur["left"] == xs[0] else " 右屏"
+        elif len(mons) >= 3 and xs[0] != xs[-1]:
+            pos = " 左屏" if cur["left"] == xs[0] else (" 右屏" if cur["left"] == xs[-1] else " 中屏")
+        return f"[Screen {idx}/{len(mons)}{pos}]"
+
+    def follow_active_monitor(self) -> tuple[int, int, bool]:
+        """Auto-switch monitor_index to the screen under the mouse cursor (or frontmost window center)."""
+        mons = self.list_monitors()
+        total = len(mons)
+        if total <= 1:
+            self.monitor_index = 1
+            return 1, 1, False
+
+        pt = _cursor_position()
+        if pt is None:
+            rect = _frontmost_window_rect()
+            if rect is not None:
+                pt = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+        if pt is None:
+            return self.monitor_index, total, False
+
+        px, py = pt
+        for m in mons:
+            if m["left"] <= px < m["left"] + m["width"] and m["top"] <= py < m["top"] + m["height"]:
+                changed = self.monitor_index != m["index"]
+                self.monitor_index = m["index"]
+                return self.monitor_index, total, changed
+        return self.monitor_index, total, False
+
+    def switch_monitor(self, target: int | str) -> tuple[int, int, str]:
+        """Switch active monitor by 1-based index or direction ('next'/'other'/'primary'/'secondary'/'left'/'right')."""
+        mons = self.list_monitors()
+        total = len(mons)
+        if total <= 1:
+            self.monitor_index = 1
+            return 1, 1, "当前仅有 1 块显示器"
+
+        cur_idx = self.monitor_index if 1 <= self.monitor_index <= total else 1
+        new_idx = cur_idx
+        if isinstance(target, int):
+            new_idx = max(1, min(total, target))
+        else:
+            t = str(target).strip().lower()
+            if t.isdigit():
+                new_idx = max(1, min(total, int(t)))
+            elif t in ("primary", "main", "1"):
+                new_idx = 1
+            elif t in ("secondary", "sub", "2"):
+                new_idx = 2 if total >= 2 else 1
+            elif t in ("next", "other", "toggle"):
+                new_idx = (cur_idx % total) + 1
+            elif t == "left":
+                by_x = sorted(mons, key=lambda m: (m["left"], m["index"]))
+                pos = next(i for i, m in enumerate(by_x) if m["index"] == cur_idx)
+                new_idx = by_x[max(0, pos - 1)]["index"]
+            elif t == "right":
+                by_x = sorted(mons, key=lambda m: (m["left"], m["index"]))
+                pos = next(i for i, m in enumerate(by_x) if m["index"] == cur_idx)
+                new_idx = by_x[min(len(by_x) - 1, pos + 1)]["index"]
+
+        self.monitor_index = new_idx
+        tag = self.monitor_tag()
+        return new_idx, total, f"已切换到 {new_idx}/{total} 号屏 {tag}".strip()
 
     def _sct(self):
         sct = getattr(self._tls, "sct", None)
@@ -159,8 +245,12 @@ class MssScreen:
         for gy in range(first_y, y1_norm, step_norm):
             y = round(h * (gy - y0_norm) / span_y)
             label = str(gy)
-            cv2.putText(bgr, label, (3, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 0, 0), 2, cv2.LINE_AA)
-            cv2.putText(bgr, label, (3, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 240, 255), 1, cv2.LINE_AA)
+            # Place Y-axis labels on the right edge so they never occlude left-edge
+            # Excel row numbers, IDE line numbers, or sidebar icons.
+            (tw, _th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+            lx = max(2, w - tw - 4)
+            cv2.putText(bgr, label, (lx, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.putText(bgr, label, (lx, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 240, 255), 1, cv2.LINE_AA)
 
     @staticmethod
     def _overlay_marker_cv2(
@@ -201,7 +291,7 @@ class MssScreen:
     def grab_thumb(self) -> bytes:
         """Ultra-fast 96x60 grayscale thumbnail only (skips 1024px resize, grid, and JPEG)."""
         sct = self._sct()
-        mon = sct.monitors[self.monitor_index]
+        mon = self._active_monitor(sct)
         raw = sct.grab(mon)
         try:
             import cv2
@@ -218,7 +308,7 @@ class MssScreen:
 
     def grab(self, marker: tuple[int, int] | None = None) -> CapturedFrame:
         sct = self._sct()
-        mon = sct.monitors[self.monitor_index]
+        mon = self._active_monitor(sct)
         raw = sct.grab(mon)
 
         try:
@@ -299,7 +389,7 @@ class MssScreen:
             return self.grab(marker=marker)
 
         sct = self._sct()
-        mon = sct.monitors[self.monitor_index]
+        mon = self._active_monitor(sct)
         raw = sct.grab(mon)
 
         try:
@@ -369,7 +459,7 @@ class MssScreen:
         Generous side/bottom padding keeps dropdown menus and dialog popovers visible inside the crop.
         """
         sct = self._sct()
-        mon = sct.monitors[self.monitor_index]
+        mon = self._active_monitor(sct)
         ml, mt, mw, mh = float(mon["left"]), float(mon["top"]), float(mon["width"]), float(mon["height"])
         if mw <= 0 or mh <= 0:
             return None
@@ -379,6 +469,10 @@ class MssScreen:
             return None
         rx, ry, rw, rh = rect
         if rw < 120 or rh < 80:
+            return None
+        # Ensure the window's center actually belongs to this monitor (multi-monitor safety)
+        cx, cy = rx + rw * 0.5, ry + rh * 0.5
+        if not (ml <= cx < ml + mw and mt <= cy < mt + mh):
             return None
 
         x0 = max(0, min(1000, round((rx - ml) * 1000.0 / mw)))
@@ -397,6 +491,44 @@ class MssScreen:
             min(1000, x1 + pad_x),
             min(1000, y1 + pad_bottom),
         )
+
+
+def _cursor_position() -> tuple[float, float] | None:
+    """Return current global mouse cursor coordinates (x, y) across multi-monitor virtual desktop."""
+    if sys.platform == "darwin":
+        try:
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+            class _CGPoint(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+            cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+            cg.CGEventCreate.restype = ctypes.c_void_p
+            cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+            cg.CGEventGetLocation.restype = _CGPoint
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+            ev = cg.CGEventCreate(None)
+            if not ev:
+                return None
+            try:
+                pt = cg.CGEventGetLocation(ev)
+                return float(pt.x), float(pt.y)
+            finally:
+                cf.CFRelease(ev)
+        except Exception:
+            return None
+    elif sys.platform == "win32":
+        try:
+            from ctypes import wintypes
+
+            pt = wintypes.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return float(pt.x), float(pt.y)
+        except Exception:
+            return None
+    return None
 
 
 def _frontmost_window_rect() -> tuple[float, float, float, float] | None:
@@ -469,7 +601,8 @@ def _frontmost_window_rect() -> tuple[float, float, float, float] | None:
                     v_b = cf.CFDictionaryGetValue(d, k_bounds)
                     rect = _CGRect()
                     if v_b and cg.CGRectMakeWithDictionaryRepresentation(v_b, ctypes.byref(rect)):
-                        if rect.w >= 120 and rect.h >= 80:
+                        # Skip thin chrome/toolbar auxiliary strips (e.g. Safari/VS Code 1470x124 top bar)
+                        if rect.w >= 200 and rect.h >= 180 and (rect.w / max(1.0, rect.h)) <= 4.2:
                             return (float(rect.x), float(rect.y), float(rect.w), float(rect.h))
             finally:
                 if arr:

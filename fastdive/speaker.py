@@ -21,18 +21,21 @@ import time
 from typing import Any, Protocol
 
 from .config import Config
+from .usage import UsageTracker
 
 OUTPUT_RATE = 24000
 _SPEAKER_INSTRUCTIONS = (
-    "你是极速桌面助手的语音播报声道。用自然、干脆利落、略偏快的语速，"
-    "把用户发来的短句原样读完，绝不拖音、不寒暄、不加词、不解释。"
+    "你是极速桌面助手的语音播报声道。用自然清晰、略偏快的语速，"
+    "把用户发来的文字原样朗读出来，绝不拖音、不寒暄、不加词、不解释。"
 )
 _SILENT_LOG = logging.Logger("fastdive.speaker")
 _SILENT_LOG.disabled = True
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
 _SENSITIVE_RE = re.compile(
-    r"(?:密码|口令|验证码|密钥|私钥|银行卡|身份证|\bsk-[a-z0-9_-]{8,}\b|\b(?:password|token|secret|api_key)\b)",
+    r"(?:(?:密码|口令|验证码|密钥|私钥|银行卡号?|身份证号?)\s*(?:是|为|[:：=])\s*\S+"
+    r"|\bsk-[a-z0-9_-]{8,}\b"
+    r"|\b(?:password|token|secret|api_key)\s*(?:is|[:=])\s*\S+)",
     re.I,
 )
 _STRIP_RE = re.compile(r"[`*_#<>{}\[\]|~\"'()（）]+")
@@ -49,11 +52,49 @@ def clean_speech_text(text: str, max_chars: int = 24) -> str:
     cleaned = " ".join(cleaned.split()).strip(" ·:：，,；;")
     if not any(ch.isalnum() for ch in cleaned):
         return ""
-    if len(cleaned) > max_chars:
+    if max_chars > 0 and len(cleaned) > max_chars:
         excerpt = cleaned[: max_chars - 1]
         cut = max(excerpt.rfind(p) for p in "。！？.!?")
         cleaned = excerpt[: cut + 1] if cut >= 14 else excerpt.rstrip(" ，,、：:") + "。"
     return cleaned
+
+
+def split_speech_chunks(text: str, *, max_chars: int = 90) -> list[str]:
+    """Split a long spoken passage into natural sentence chunks for fast low-TTFA streaming TTS."""
+    cleaned = clean_speech_text(text, max_chars=0)
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[。！？!?；;])\s*", cleaned) if p.strip()]
+    chunks: list[str] = []
+    buf = ""
+    for part in parts:
+        if len(part) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            # Further slice long clause on commas or fixed boundary
+            rem = part
+            while len(rem) > max_chars:
+                cut = max(rem.rfind(c, 20, max_chars) for c in ("，", ",", "、", " "))
+                if cut <= 0:
+                    cut = max_chars
+                else:
+                    cut += 1
+                chunks.append(rem[:cut].strip())
+                rem = rem[cut:].strip()
+            if rem:
+                buf = rem
+            continue
+        if not buf:
+            buf = part
+        elif len(buf) + len(part) <= max_chars:
+            buf += part
+        else:
+            chunks.append(buf)
+            buf = part
+    if buf:
+        chunks.append(buf)
+    return chunks
 
 
 def _resample_pcm16(raw: bytes, src_rate: int, dst_rate: int) -> bytes:
@@ -73,6 +114,7 @@ def _resample_pcm16(raw: bytes, src_rate: int, dst_rate: int) -> bytes:
 
 class Speaker(Protocol):
     def speak(self, text: str) -> None: ...
+    def speak_long(self, text: str, *, append: bool = False) -> None: ...
     def stop(self) -> None: ...
     def is_echo(self, transcript: str) -> bool: ...
     def wait_idle(self, timeout_s: float = 8.0) -> None: ...
@@ -81,6 +123,9 @@ class Speaker(Protocol):
 
 class NullSpeaker:
     def speak(self, text: str) -> None:
+        pass
+
+    def speak_long(self, text: str, *, append: bool = False) -> None:
         pass
 
     def stop(self) -> None:
@@ -142,8 +187,8 @@ class _PCMPlayer:
             self.open()
         data = pcm24k if self._device_rate == OUTPUT_RATE else _resample_pcm16(pcm24k, OUTPUT_RATE, self._device_rate)
         with self._lock:
-            # Cap backlog to 20s to avoid runaway memory
-            max_bytes = self._device_rate * 2 * 20
+            # Cap backlog to 60s to support smooth multi-sentence reading without runaway memory
+            max_bytes = self._device_rate * 2 * 60
             if len(self._buf) + len(data) <= max_bytes:
                 self._buf.extend(data)
 
@@ -179,13 +224,15 @@ class CloudSpeaker:
         cfg: Config,
         *,
         enabled: bool = True,
-        echo_window_s: float = 2.8,
+        echo_window_s: float = 1.0,
         on_log=lambda _m: None,
+        usage_tracker: UsageTracker | None = None,
     ) -> None:
         self.cfg = cfg
         self.enabled = enabled
         self.echo_window_s = echo_window_s
         self.on_log = on_log
+        self._usage = usage_tracker
 
         self._player = _PCMPlayer()
         self._state_lock = threading.Lock()
@@ -220,13 +267,40 @@ class CloudSpeaker:
             self._generation += 1
             gen = self._generation
             self._last_spoken_norm = self._norm(msg)
-            est_sec = max(1.5, len(msg) / 4.2)
+            est_sec = max(0.8, len(msg) / 5.0)
             self._spoken_until = time.monotonic() + est_sec + self.echo_window_s
             self._busy = True
         self._player.clear()
         loop = self._loop
         if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._enqueue_on_loop, gen, msg)
+            loop.call_soon_threadsafe(self._enqueue_on_loop, gen, msg, True)
+
+    def speak_long(self, text: str, *, append: bool = False) -> None:
+        """Read a longer explanation/summary aloud in smooth sentence chunks.
+
+        When append=False, interrupts any prior playback and starts a new reading generation.
+        When append=True, queues additional chunks onto the current reading generation without cutting off audio.
+        """
+        if not self.enabled or self._closed:
+            return
+        chunks = split_speech_chunks(text, max_chars=90)
+        if not chunks:
+            return
+        with self._state_lock:
+            if not append:
+                self._generation += 1
+            gen = self._generation
+            joined = "".join(chunks)
+            self._last_spoken_norm = self._norm(joined[-60:])
+            est_sec = max(1.0, len(joined) / 4.8)
+            self._spoken_until = max(self._spoken_until, time.monotonic() + est_sec + self.echo_window_s)
+            self._busy = True
+        if not append:
+            self._player.clear()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            for idx, chunk in enumerate(chunks):
+                loop.call_soon_threadsafe(self._enqueue_on_loop, gen, chunk, (not append and idx == 0))
 
     def stop(self) -> None:
         with self._state_lock:
@@ -276,15 +350,17 @@ class CloudSpeaker:
             self._thread = None
         self._player.close()
 
-    def _enqueue_on_loop(self, gen: int, msg: str) -> None:
-        if self._cancel_ev is not None:
-            self._cancel_ev.set()
+    def _enqueue_on_loop(self, gen: int, msg: str, interrupt: bool = True) -> None:
+        if interrupt:
+            if self._cancel_ev is not None:
+                self._cancel_ev.set()
+            if self._queue is not None:
+                while not self._queue.empty():
+                    try:
+                        self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
         if self._queue is not None:
-            while not self._queue.empty():
-                try:
-                    self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
             self._queue.put_nowait((gen, msg))
 
     def _signal_cancel_on_loop(self) -> None:
@@ -439,7 +515,7 @@ class CloudSpeaker:
         )
         await ws.send(json.dumps({"type": "response.create"}))
 
-        deadline = time.monotonic() + 18.0
+        deadline = time.monotonic() + 45.0
         while True:
             with self._state_lock:
                 stale = gen != self._generation
@@ -473,6 +549,10 @@ class CloudSpeaker:
                                 time.monotonic() + len(pcm) / (OUTPUT_RATE * 2) + self.echo_window_s,
                             )
             elif kind == "response.done":
+                if self._usage is not None:
+                    resp_usage = (msg.get("response") or {}).get("usage")
+                    if isinstance(resp_usage, dict):
+                        self._usage.record("tts", self.cfg.model, resp_usage)
                 return
             elif kind == "error":
                 raise RuntimeError(str(msg.get("error")))
