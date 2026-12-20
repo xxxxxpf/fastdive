@@ -5,7 +5,6 @@ __pycache__/
 .local/
 .DS_Store
 report/
-README.md
 tests/
 *.aux
 *.out
