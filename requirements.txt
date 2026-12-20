@@ -1,0 +1,6 @@
+websockets>=15.0.0
+mss>=10.0.0
+opencv-python-headless>=4.10.0
+numpy>=2.0.0
+sounddevice>=0.5.0
+pywin32>=310; sys_platform=="win32"

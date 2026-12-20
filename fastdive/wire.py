@@ -1,0 +1,404 @@
+"""Clean Bailian Qwen3.8-Omni-Flash-Realtime WebSocket wire client.
+
+Preserves the exact protocol contract verified in Hawking/galfdesk/qwen_wire.py:
+- No HTTP redirects (never leaks Authorization header)
+- compression=None, max_size=4MB
+- 16kHz s16le mono PCM audio (20ms = 640B chunks)
+- Image commit via silence PCM + input_image_buffer.append + input_audio_buffer.commit
+- Adds true streaming delta iteration (text + tool calls) and response.cancel
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+from .config import Config
+
+RATE = 16000
+BLOCK_SAMPLES = 320  # 20 ms at 16 kHz
+AUDIO_CHUNK_BYTES = BLOCK_SAMPLES * 2  # 640 bytes s16le mono
+SILENCE_20MS_B64 = base64.b64encode(bytes(AUDIO_CHUNK_BYTES)).decode("ascii")
+SILENCE_200MS_B64 = base64.b64encode(bytes(6400)).decode("ascii")
+
+PCM_AUDIO_FORMAT = {
+    "input": {
+        "format": {
+            "type": "pcm",
+            "sample_rate": RATE,
+            "sample_format": "s16le",
+            "channels": 1,
+        }
+    }
+}
+
+_SILENT_LOG = logging.Logger("fastdive.wire")
+_SILENT_LOG.disabled = True
+
+
+class WireError(RuntimeError):
+    """Protocol, auth, quota, or connection error from Bailian Realtime."""
+
+
+def dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def build_vad(cfg: Config) -> dict[str, Any]:
+    if cfg.vad_type == "semantic_vad":
+        return {"type": "semantic_vad"}
+    return {
+        "type": "server_vad",
+        "threshold": cfg.vad_threshold,
+        "silence_duration_ms": cfg.vad_silence_ms,
+    }
+
+
+def build_session_config(
+    instructions: str,
+    cfg: Config,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    voice: bool = False,
+) -> dict[str, Any]:
+    """Build session.update payload matching Bailian's exact schema."""
+    payload: dict[str, Any] = {
+        "modalities": ["text", "audio"] if cfg.speak_replies else ["text"],
+        "audio": PCM_AUDIO_FORMAT,
+        "instructions": instructions,
+        "tools": list(tools or ()),
+        "turn_detection": build_vad(cfg) if voice else None,
+        "input_audio_transcription": {"model": cfg.asr_model} if voice else None,
+    }
+    if cfg.video_compact in ("none", "normal"):
+        payload["video"] = {"input": {"representation_compact": cfg.video_compact}}
+    return payload
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """Normalized event yielded while streaming a single response."""
+
+    kind: str  # "text_delta" | "audio_delta" | "tool_call" | "done"
+    text: str = ""
+    audio_b64: str = ""
+    call_id: str = ""
+    name: str = ""
+    arguments: str = ""
+    response: dict[str, Any] = field(default_factory=dict)
+    elapsed_ms: float = 0.0
+
+
+def extract_tool_calls(response: dict[str, Any]) -> list[tuple[str, str, str]]:
+    calls: list[tuple[str, str, str]] = []
+    for item in response.get("output") or ():
+        if item.get("type") == "function_call" and item.get("status", "completed") == "completed":
+            cid, name, args = item.get("call_id"), item.get("name"), item.get("arguments")
+            if all(isinstance(v, str) and v for v in (cid, name, args)):
+                calls.append((cid, name, args))
+    return calls
+
+
+def extract_text(response: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for item in response.get("output") or ():
+        if item.get("type") == "message":
+            for part in item.get("content") or ():
+                if part.get("type") in ("text", "output_text") and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+    return "".join(parts)
+
+
+class RealtimeWire:
+    """Low-latency async wrapper over a single Bailian Realtime WebSocket."""
+
+    def __init__(self, socket: Any, cfg: Config, *, voice: bool = False):
+        self.socket = socket
+        self.cfg = cfg
+        self.voice = voice
+        self.writer = asyncio.Lock()
+        self.opened_at = time.monotonic()
+        self.images_sent = 0
+        self.audio_packets = 0
+        self.consumed_calls: set[str] = set()
+        self._has_uncommitted_audio = False
+        self._vad = build_vad(cfg)
+
+    @property
+    def age_seconds(self) -> float:
+        return time.monotonic() - self.opened_at
+
+    @property
+    def needs_handoff(self) -> bool:
+        return (
+            self.age_seconds >= self.cfg.handoff_after_seconds
+            or self.images_sent >= self.cfg.handoff_after_images
+        )
+
+    async def send(self, kind: str, **fields: Any) -> None:
+        try:
+            await self.socket.send(dumps({"type": kind, **fields}))
+        except (OSError, TimeoutError) as exc:
+            raise WireError(f"WebSocket 发送中断: {exc}") from exc
+        except Exception as exc:
+            if exc.__class__.__name__.startswith("ConnectionClosed"):
+                raise WireError(f"WebSocket 连接已关闭: {exc}") from exc
+            raise
+
+    async def receive(self) -> dict[str, Any]:
+        try:
+            raw = await self.socket.recv()
+        except (OSError, TimeoutError) as exc:
+            raise WireError(f"WebSocket 接收中断: {exc}") from exc
+        except Exception as exc:
+            if exc.__class__.__name__.startswith("ConnectionClosed"):
+                raise WireError(f"WebSocket 连接已关闭: {exc}") from exc
+            raise
+        msg = json.loads(raw)
+        if msg.get("type") == "input_audio_buffer.committed":
+            self._has_uncommitted_audio = False
+        if msg.get("type") == "error":
+            err = msg.get("error") or {}
+            detail = str(err.get("message", "") if isinstance(err, dict) else err)
+            low = detail.lower()
+            if any(
+                k in low
+                for k in (
+                    "append image before append audio",
+                    "different input origin",
+                    "cannot cancel response",
+                    "no active response",
+                )
+            ):
+                # Non-fatal race if server VAD auto-committed, overlapped, or L0 canceled before response.created
+                return {"type": "fastdive.ignored_error", "detail": detail}
+            if any(t in low for t in ("quota", "balance", "arrear", "rate limit", "insufficient")):
+                raise WireError(f"百炼额度不足或限流: {detail}")
+            if "audio buffer" in low:
+                raise WireError(f"音视频缓冲区错误: {detail}")
+            raise WireError(f"千问实时服务错误: {detail}")
+        return msg
+
+    async def expect(self, kind: str, timeout_s: float = 10.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        for _ in range(256):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise WireError(f"等待 {kind} 超时。")
+            try:
+                event = await asyncio.wait_for(self.receive(), timeout=rem)
+            except asyncio.TimeoutError as exc:
+                raise WireError(f"等待 {kind} 超时。") from exc
+            if event.get("type") == kind:
+                return event
+        raise WireError(f"等待 {kind} 超时或事件过多。")
+
+    async def send_text(self, text: str) -> None:
+        async with self.writer:
+            await self.send(
+                "conversation.item.create",
+                item={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            )
+
+    async def send_tool_output(self, call_id: str, body: dict[str, Any]) -> None:
+        async with self.writer:
+            await self.send(
+                "conversation.item.create",
+                item={
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": dumps(body),
+                },
+            )
+
+    async def append_audio(self, pcm_bytes: bytes) -> None:
+        async with self.writer:
+            await self.send(
+                "input_audio_buffer.append",
+                audio=base64.b64encode(pcm_bytes).decode("ascii"),
+            )
+            self._has_uncommitted_audio = True
+            self.audio_packets += 1
+
+    async def append_image(self, jpeg: bytes) -> None:
+        """Atomically prepend 20ms silence before every image frame.
+
+        Prevents the server-VAD auto-commit race where the server clears its audio buffer
+        while the client still believes audio is uncommitted.
+        """
+        async with self.writer:
+            await self.send("input_audio_buffer.append", audio=SILENCE_20MS_B64)
+            self._has_uncommitted_audio = True
+            self.audio_packets += 1
+            await self.send(
+                "input_image_buffer.append",
+                image=base64.b64encode(jpeg).decode("ascii"),
+            )
+            self.images_sent += 1
+
+    async def commit_image(self, jpeg: bytes | None) -> None:
+        """Bailian requires images to be committed together with an audio buffer."""
+        if not jpeg:
+            return
+        async with self.writer:
+            if self.voice:
+                await self.send("session.update", session={"turn_detection": None})
+            await self.send("input_audio_buffer.append", audio=SILENCE_200MS_B64)
+            await self.send(
+                "input_image_buffer.append",
+                image=base64.b64encode(jpeg).decode("ascii"),
+            )
+            self.images_sent += 1
+            await self.send("input_audio_buffer.commit")
+            self._has_uncommitted_audio = False
+            if self.voice:
+                await self.send("session.update", session={"turn_detection": self._vad})
+
+    async def commit_and_request(self, jpeg: bytes | None, text: str) -> None:
+        """Atomically commit image + send receipt text + request response under one writer lock.
+
+        Prevents mic PCM chunks or ambient frames from interleaving mid-turn in voice mode.
+        """
+        async with self.writer:
+            if self.voice:
+                await self.send("session.update", session={"turn_detection": None})
+            if jpeg:
+                await self.send("input_audio_buffer.append", audio=SILENCE_200MS_B64)
+                await self.send(
+                    "input_image_buffer.append",
+                    image=base64.b64encode(jpeg).decode("ascii"),
+                )
+                self.images_sent += 1
+                await self.send("input_audio_buffer.commit")
+                self._has_uncommitted_audio = False
+            await self.send(
+                "conversation.item.create",
+                item={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            )
+            await self.send("response.create")
+            if self.voice:
+                await self.send("session.update", session={"turn_detection": self._vad})
+
+    async def request_response(self) -> None:
+        async with self.writer:
+            await self.send("response.create")
+
+    async def cancel_response(self) -> None:
+        async with self.writer:
+            await self.send("response.cancel")
+
+    async def stream_response(self, timeout_s: float = 15.0) -> AsyncIterator[StreamEvent]:
+        """Yield text deltas & tool calls immediately as packets arrive (no waiting for response.done)."""
+        started = time.perf_counter()
+        response_id: str | None = None
+        seen_text_delta = False
+
+        async with asyncio.timeout(timeout_s):
+            while True:
+                event = await self.receive()
+                kind = event.get("type", "")
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+                if kind == "response.created":
+                    rid = (event.get("response") or {}).get("id")
+                    if rid and response_id is None:
+                        response_id = rid
+                    continue
+
+                if response_id is not None:
+                    ev_rid = event.get("response_id") or (event.get("response") or {}).get("id")
+                    if ev_rid and ev_rid != response_id:
+                        continue
+
+                if kind in ("response.text.delta", "response.output_text.delta"):
+                    delta = event.get("delta")
+                    if isinstance(delta, str) and delta:
+                        seen_text_delta = True
+                        yield StreamEvent(kind="text_delta", text=delta, elapsed_ms=elapsed_ms)
+                    continue
+
+                if kind in ("response.audio.delta", "response.output_audio.delta"):
+                    delta = event.get("delta")
+                    if isinstance(delta, str) and delta:
+                        yield StreamEvent(kind="audio_delta", audio_b64=delta, elapsed_ms=elapsed_ms)
+                    continue
+
+                if kind == "response.done":
+                    resp = event.get("response") or {}
+                    status = resp.get("status", "completed")
+                    if status == "cancelled":
+                        yield StreamEvent(kind="done", response=resp, elapsed_ms=elapsed_ms)
+                        return
+                    if status != "completed":
+                        raise WireError(f"千问响应未完整结束: status={status}")
+                    # Fallback: if server sent no streaming deltas, emit full text once.
+                    if not seen_text_delta:
+                        full_text = extract_text(resp)
+                        if full_text:
+                            yield StreamEvent(kind="text_delta", text=full_text, elapsed_ms=elapsed_ms)
+                    for cid, name, args in extract_tool_calls(resp):
+                        if cid not in self.consumed_calls:
+                            self.consumed_calls.add(cid)
+                            yield StreamEvent(
+                                kind="tool_call",
+                                call_id=cid,
+                                name=name,
+                                arguments=args,
+                                elapsed_ms=elapsed_ms,
+                            )
+                    yield StreamEvent(kind="done", response=resp, elapsed_ms=elapsed_ms)
+                    return
+
+
+@asynccontextmanager
+async def open_wire(
+    cfg: Config,
+    instructions: str,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    voice: bool = False,
+) -> AsyncIterator[RealtimeWire]:
+    """Open a verified Bailian Realtime WebSocket (no redirects, no compression)."""
+    cfg.validate()
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import InvalidStatus, WebSocketException
+
+    class _NoRedirectConnect(connect):
+        def process_redirect(self, exc: Any) -> Any:
+            return exc
+
+    session_cfg = build_session_config(instructions, cfg, tools=tools, voice=voice)
+    try:
+        async with _NoRedirectConnect(
+            cfg.endpoint,
+            additional_headers={"Authorization": f"Bearer {cfg.api_key}"},
+            logger=_SILENT_LOG,
+            open_timeout=9,
+            close_timeout=0.5,
+            compression=None,
+            max_size=4 * 1024 * 1024,
+        ) as ws:
+            wire = RealtimeWire(ws, cfg, voice=voice)
+            await wire.expect("session.created")
+            await wire.send("session.update", session=session_cfg)
+            await wire.expect("session.updated")
+            yield wire
+    except InvalidStatus as exc:
+        raise WireError(f"百炼握手失败 HTTP {exc.response.status_code}，请核对空间/密钥/权限。") from None
+    except (WebSocketException, OSError, TimeoutError) as exc:
+        raise WireError(f"千问实时连接异常: {exc}") from None

@@ -1,0 +1,17 @@
+.env
+last_run.log
+__pycache__/
+*.pyc
+.local/
+.DS_Store
+report/
+README.md
+tests/
+*.aux
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+
