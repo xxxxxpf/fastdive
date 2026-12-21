@@ -908,7 +908,7 @@ def _run_hud_process() -> int:
             hdr.setSpacing(6)
             title = QLabel("WindDive 控制台")
             title.setStyleSheet("font-size: 12px; font-weight: bold; color: #F8FAFC;")
-            self._cost_lbl = QLabel("今日 ≈ ¥0.00")
+            self._cost_lbl = QLabel("今日 0 tok")
             self._cost_lbl.setObjectName("CostBadge")
             close_x = QPushButton("×")
             close_x.setObjectName("CloseMini")
@@ -1145,14 +1145,14 @@ def _run_hud_process() -> int:
             emit("quit")
 
         def refresh_cost(self) -> None:
-            toks, cny = today_usage_brief()
+            toks = today_usage_brief()
             if toks >= 10_000:
                 tok_s = f"{toks / 10_000.0:.1f}万"
             elif toks > 0:
                 tok_s = f"{toks:,}"
             else:
                 tok_s = "0"
-            self._cost_lbl.setText(f"今日 ≈ ¥{cny:.2f} · {tok_s} tok")
+            self._cost_lbl.setText(f"今日 {tok_s} tok")
 
         def _refresh_ui(self) -> None:
             for key, btn in self._toggle_btns.items():

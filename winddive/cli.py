@@ -527,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="?",
         default="voice",
         choices=("voice", "probe", "usage", "doctor"),
-        help="voice=语音操控(默认), probe=延迟探针, usage=查看本地 Token 用量与费用估算, doctor=启动环境体检",
+        help="voice=语音操控(默认), probe=延迟探针, usage=查看本地 Token 用量统计, doctor=启动环境体检",
     )
     parser.add_argument("--dry-run", action="store_true", help="只解析不真正操作键鼠")
     parser.add_argument("--no-grid", action="store_true", help="关闭画面 0..1000 视觉坐标刻度网格")
