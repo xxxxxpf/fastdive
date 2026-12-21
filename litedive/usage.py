@@ -215,7 +215,7 @@ def format_usage_report(path: Path = DEFAULT_USAGE_PATH, *, days: int = 7) -> st
         out_lines.append(f"  {'合计':<18} | total={tot_all:,} tokens")
         return out_lines
 
-    lines: list[str] = [f"WindDive 本地 API Token 用量统计（数据源: {path}，共 {records} 条记录）", ""]
+    lines: list[str] = [f"LiteDive 本地 API Token 用量统计（数据源: {path}，共 {records} 条记录）", ""]
     if today in by_day:
         lines.extend(_fmt_group(f"今日 ({today})", by_day[today]))
         lines.append("")

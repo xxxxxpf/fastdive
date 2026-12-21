@@ -1,13 +1,13 @@
-"""WindDive configuration for generic OpenAI-compatible Realtime & independent LLM APIs.
+"""LiteDive configuration for generic OpenAI-compatible Realtime & independent LLM APIs.
 
 - Realtime WebSocket API (generic):
-  - WINDDIVE_REALTIME_URL (wss:// or ws:// endpoint)
-  - WINDDIVE_REALTIME_API_KEY (Bearer token; optional for local ws://)
-  - WINDDIVE_REALTIME_MODEL (appended as ?model=... when not already present in URL)
-  - WINDDIVE_REALTIME_HEADERS (optional JSON dict of extra handshake headers)
-  - WINDDIVE_REALTIME_IMAGE_MODE ("buffer" or "item")
+  - LITEDIVE_REALTIME_URL (wss:// or ws:// endpoint)
+  - LITEDIVE_REALTIME_API_KEY (Bearer token; optional for local ws://)
+  - LITEDIVE_REALTIME_MODEL (appended as ?model=... when not already present in URL)
+  - LITEDIVE_REALTIME_HEADERS (optional JSON dict of extra handshake headers)
+  - LITEDIVE_REALTIME_IMAGE_MODE ("buffer" or "item")
 - Independent LLM Co-Processor API (generic OpenAI-compatible Chat Completions):
-  - WINDDIVE_LLM_BASE_URL, WINDDIVE_LLM_API_KEY, WINDDIVE_LLM_MODEL, ...
+  - LITEDIVE_LLM_BASE_URL, LITEDIVE_LLM_API_KEY, LITEDIVE_LLM_MODEL, ...
 """
 
 from __future__ import annotations
@@ -77,10 +77,10 @@ def build_endpoint(realtime_url: str, model: str = "") -> str:
     """Validate and build a generic Realtime WebSocket endpoint (wss:// or ws://)."""
     url = (realtime_url or "").strip()
     if not url:
-        raise ValueError("缺少有效的 Realtime WebSocket 地址 (WINDDIVE_REALTIME_URL)。")
+        raise ValueError("缺少有效的 Realtime WebSocket 地址 (LITEDIVE_REALTIME_URL)。")
     parsed = urlsplit(url)
     if parsed.scheme not in ("wss", "ws") or not parsed.netloc or parsed.fragment:
-        raise ValueError("WINDDIVE_REALTIME_URL 必须是合法的 wss:// 或 ws:// 地址。")
+        raise ValueError("LITEDIVE_REALTIME_URL 必须是合法的 wss:// 或 ws:// 地址。")
     model_clean = (model or "").strip()
     if model_clean:
         pairs = parse_qsl(parsed.query, keep_blank_values=True)
@@ -124,7 +124,7 @@ class Config:
     vad_threshold: float = 0.80
     vad_silence_ms: int = 340
     audio_noise_reduction: str = "near_field"  # "near_field" (default), "far_field", or "none"
-    # Optional sidecar cloud ASR transcript (OFF by default; specify WINDDIVE_ASR_MODEL when needed)
+    # Optional sidecar cloud ASR transcript (OFF by default; specify LITEDIVE_ASR_MODEL when needed)
     transcript_enabled: bool = False
     asr_model: str = ""
     # Multi-monitor & anti-bystander / anti-noise guards
@@ -207,7 +207,7 @@ class Config:
         key = (self.api_key or "").strip()
         if ep.startswith("wss://"):
             if not key or not key.isascii() or not key.isprintable() or " " in key:
-                raise ValueError("请配置有效的 WINDDIVE_REALTIME_API_KEY。")
+                raise ValueError("请配置有效的 LITEDIVE_REALTIME_API_KEY。")
 
     @classmethod
     def load(cls, root: Path | None = None, **overrides: Any) -> "Config":
@@ -220,7 +220,7 @@ class Config:
         from .prefs import load_prefs
 
         prefs = load_prefs()
-        raw_priv_kw = get("WINDDIVE_PRIVACY_KEYWORDS")
+        raw_priv_kw = get("LITEDIVE_PRIVACY_KEYWORDS")
         env_kws = [k.strip() for k in re.split(r"[,，;；]+", raw_priv_kw) if k.strip()]
         pref_kws = [
             str(k).strip()
@@ -236,28 +236,28 @@ class Config:
                 merged_kws.append(k)
         priv_keywords = tuple(merged_kws)
 
-        raw_ng_prof = get("WINDDIVE_NOISE_PROFILE") or str(prefs.get("noise_profile") or "")
-        ng_enabled = get("WINDDIVE_NOISE_GATE", default="1").lower() not in ("0", "false", "no", "off")
+        raw_ng_prof = get("LITEDIVE_NOISE_PROFILE") or str(prefs.get("noise_profile") or "")
+        ng_enabled = get("LITEDIVE_NOISE_GATE", default="1").lower() not in ("0", "false", "no", "off")
         if raw_ng_prof.lower() in ("off", "quiet", "standard", "office"):
             ng_profile = raw_ng_prof.lower()
             ng_enabled = ng_profile != "off"
         else:
             ng_profile = "standard" if ng_enabled else "off"
 
-        raw_takeover_px = get("WINDDIVE_MOUSE_TAKEOVER_PX")
+        raw_takeover_px = get("LITEDIVE_MOUSE_TAKEOVER_PX")
         takeover_px = int(raw_takeover_px) if raw_takeover_px.isdigit() and int(raw_takeover_px) >= 20 else 90
-        raw_idle_sleep = get("WINDDIVE_IDLE_SLEEP_SECONDS")
+        raw_idle_sleep = get("LITEDIVE_IDLE_SLEEP_SECONDS")
         try:
             idle_sleep_s = max(0.0, float(raw_idle_sleep)) if raw_idle_sleep else 300.0
         except ValueError:
             idle_sleep_s = 300.0
 
-        raw_vad_thr = get("WINDDIVE_VAD_THRESHOLD")
+        raw_vad_thr = get("LITEDIVE_VAD_THRESHOLD")
         try:
             vad_thr = max(0.0, min(1.0, float(raw_vad_thr))) if raw_vad_thr else vad_threshold_for_profile(ng_profile)
         except ValueError:
             vad_thr = vad_threshold_for_profile(ng_profile)
-        raw_nr = get("WINDDIVE_AUDIO_NOISE_REDUCTION", default="near_field").lower()
+        raw_nr = get("LITEDIVE_AUDIO_NOISE_REDUCTION", default="near_field").lower()
         audio_nr = raw_nr if raw_nr in ("near_field", "far_field") else "none"
 
         def _bool_setting(env_name: str, pref_key: str, default: bool) -> bool:
@@ -269,10 +269,10 @@ class Config:
                 return pv
             return default
 
-        raw_tts = (get("WINDDIVE_TTS") or str(prefs.get("tts") or "local")).strip().lower()
+        raw_tts = (get("LITEDIVE_TTS") or str(prefs.get("tts") or "local")).strip().lower()
         tts_backend = raw_tts if raw_tts in ("local", "cloud", "off") else "local"
 
-        raw_img_mode = get("WINDDIVE_REALTIME_IMAGE_MODE", default="buffer").lower()
+        raw_img_mode = get("LITEDIVE_REALTIME_IMAGE_MODE", default="buffer").lower()
         image_mode = raw_img_mode if raw_img_mode in ("buffer", "item") else "buffer"
 
         # Independent LLM overrides support (convenient for CLI / tests)
@@ -299,27 +299,27 @@ class Config:
             llm_cfg = LLMConfig.load(root=base, **llm_overrides)
 
         kwargs: dict[str, Any] = dict(
-            api_key=get("WINDDIVE_REALTIME_API_KEY"),
-            realtime_url=get("WINDDIVE_REALTIME_URL"),
-            model=get("WINDDIVE_REALTIME_MODEL"),
-            realtime_headers=_parse_headers_json(get("WINDDIVE_REALTIME_HEADERS")),
+            api_key=get("LITEDIVE_REALTIME_API_KEY"),
+            realtime_url=get("LITEDIVE_REALTIME_URL"),
+            model=get("LITEDIVE_REALTIME_MODEL"),
+            realtime_headers=_parse_headers_json(get("LITEDIVE_REALTIME_HEADERS")),
             realtime_image_mode=image_mode,
-            video_compact=get("WINDDIVE_VIDEO_COMPACT"),
-            vad_type=get("WINDDIVE_VAD_TYPE", default="semantic_vad"),
+            video_compact=get("LITEDIVE_VIDEO_COMPACT"),
+            vad_type=get("LITEDIVE_VAD_TYPE", default="semantic_vad"),
             vad_threshold=vad_thr,
             audio_noise_reduction=audio_nr,
             tts_backend=tts_backend,
-            tts_voice=get("WINDDIVE_VOICE"),
-            transcript_enabled=get("WINDDIVE_TRANSCRIPT", default="0").lower() in ("1", "true", "yes", "on"),
-            asr_model=get("WINDDIVE_ASR_MODEL"),
-            ptt_enabled=_bool_setting("WINDDIVE_PTT", "ptt", False),
+            tts_voice=get("LITEDIVE_VOICE"),
+            transcript_enabled=get("LITEDIVE_TRANSCRIPT", default="0").lower() in ("1", "true", "yes", "on"),
+            asr_model=get("LITEDIVE_ASR_MODEL"),
+            ptt_enabled=_bool_setting("LITEDIVE_PTT", "ptt", False),
             noise_gate_enabled=ng_enabled,
             noise_gate_profile=ng_profile,
-            mouse_takeover_enabled=_bool_setting("WINDDIVE_MOUSE_TAKEOVER", "mouse_takeover", True),
+            mouse_takeover_enabled=_bool_setting("LITEDIVE_MOUSE_TAKEOVER", "mouse_takeover", True),
             mouse_takeover_px=takeover_px,
-            privacy_shield_enabled=_bool_setting("WINDDIVE_PRIVACY_SHIELD", "privacy_shield", True),
+            privacy_shield_enabled=_bool_setting("LITEDIVE_PRIVACY_SHIELD", "privacy_shield", True),
             privacy_keywords=priv_keywords,
-            confirm_enabled=_bool_setting("WINDDIVE_CONFIRM", "confirm_enabled", True),
+            confirm_enabled=_bool_setting("LITEDIVE_CONFIRM", "confirm_enabled", True),
             idle_sleep_seconds=idle_sleep_s,
             llm=llm_cfg,
         )

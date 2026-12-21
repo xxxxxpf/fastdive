@@ -1,6 +1,6 @@
-# WindDive
+# LiteDive
 
-WindDive 是一个面向 macOS 与 Windows 的**语音桌面操控助手**，采用「**通用 Realtime 主控 + 独立 OpenAI 兼容 LLM 协处理器**」双模型架构：
+LiteDive 是一个面向 macOS 与 Windows 的**语音桌面操控助手**，采用「**通用 Realtime 主控 + 独立 OpenAI 兼容 LLM 协处理器**」双模型架构：
 - **实时主控（通用 Realtime WebSocket 接口）**：对接任意兼容 OpenAI Realtime WebSocket 协议的多模态实时模型端点（支持 `wss://` 云端或 `ws://` 本地自建服务），完成语音理解、屏幕视觉感知与键鼠操控；
 - **内容协处理器（独立通用 LLM 接口）**：完全独立于 Realtime 凭证与端点，对接任意 OpenAI 兼容 Chat Completions SSE 接口（云端 API、OpenRouter 或本地 `SGLang` / `vLLM` / `Ollama`），在需要写长文、写代码或看屏总结时后台流式生成，并与桌面窗口切换并行衔接，流式写入编辑器、直接落盘或流式朗读给用户。
 
@@ -21,7 +21,7 @@ WindDive 是一个面向 macOS 与 Windows 的**语音桌面操控助手**，采
 ### 2. 核心特性
 
 - **实时语音交互（默认模式）**
-  - 单模型端到端聆听与推理，默认不挂载额外旁路 ASR（按需可通过 `--transcript` 与 `WINDDIVE_ASR_MODEL` 开启只读字幕日志用于排错）。
+  - 单模型端到端聆听与推理，默认不挂载额外旁路 ASR（按需可通过 `--transcript` 与 `LITEDIVE_ASR_MODEL` 开启只读字幕日志用于排错）。
   - 支持服务端近场降噪、`semantic_vad` 断句、随时开口 `<50ms` 语音打断、**零费用本地系统原生语音播报**（`LocalSpeaker`，默认，macOS `say` / Windows 常驻 SAPI）与可选云端 Realtime 语音（`--tts cloud`）及回声屏蔽。
   - **四档降噪防误触**（`关 / 安静 / 标准 / 办公`）：零依赖 `100Hz` 高通滤波 + 噪底门控 + 起始防抖（过滤键盘敲击、碰桌等 20ms 瞬时脉冲）并联动云端 VAD 阈值热更新，配合语义级 `ignore` 静默忽略旁人闲聊与可选**按键说话（`--ptt`，松手即时提交）**，大幅降低杂音误触发和 Token 消耗。
 - **流式逐行 DSL 并发执行与独立双脑协作**
@@ -52,10 +52,10 @@ WindDive 是一个面向 macOS 与 Windows 的**语音桌面操控助手**，采
 ### 3. 核心代码结构
 
 ```text
-winddive/
-├── winddive/
+litedive/
+├── litedive/
 │   ├── __init__.py   # 包公共导出接口
-│   ├── __main__.py   # `python -m winddive` 入口
+│   ├── __main__.py   # `python -m litedive` 入口
 │   ├── cli.py        # 命令行入口（voice / probe / usage / doctor）、麦克风采集与四档降噪滤波、日志落盘
 │   ├── config.py     # 通用 Realtime 配置、环境变量/.env 与本地偏好加载
 │   ├── wire.py       # 通用 OpenAI 兼容 Realtime WebSocket 协议封装（支持 buffer / item 两种图像模式与热更新）
@@ -84,12 +84,12 @@ winddive/
 ### 2. 安装依赖
 
 ```bash
-git clone https://github.com/xxxxxpf/winddive.git
-cd winddive
+git clone https://github.com/xxxxxpf/litedive.git
+cd litedive
 
 # 建议使用 conda 或 venv 创建独立环境（以 conda 为例）
-conda create -n winddive python=3.11 -y
-conda activate winddive
+conda create -n litedive python=3.11 -y
+conda activate litedive
 
 pip install -r requirements.txt
 ```
@@ -98,53 +98,53 @@ pip install -r requirements.txt
 
 ### 3. 配置环境变量（`.env`）
 
-在仓库根目录创建 `.env` 文件（已在 `.gitignore` 中忽略，**请勿提交到仓库**），也可直接运行 `python -m winddive doctor` 在图形窗口中填写保存：
+在仓库根目录创建 `.env` 文件（已在 `.gitignore` 中忽略，**请勿提交到仓库**），也可直接运行 `python -m litedive doctor` 在图形窗口中填写保存：
 
 ```ini
 # ==========================================
 # 1. 通用 Realtime 主脑 API（必填）
 #    支持任意 OpenAI 兼容 Realtime WebSocket（wss:// 云端或 ws:// 本地）
 # ==========================================
-WINDDIVE_REALTIME_URL=wss://your-realtime-host/v1/realtime
-WINDDIVE_REALTIME_API_KEY=sk-你的Realtime密钥
-WINDDIVE_REALTIME_MODEL=你的实时多模态模型名
+LITEDIVE_REALTIME_URL=wss://your-realtime-host/v1/realtime
+LITEDIVE_REALTIME_API_KEY=sk-你的Realtime密钥
+LITEDIVE_REALTIME_MODEL=你的实时多模态模型名
 
 # 可选：自定义握手请求头（JSON 格式，例如对接 OpenAI Realtime 可填 {"OpenAI-Beta":"realtime=v1"}）
-# WINDDIVE_REALTIME_HEADERS=
+# LITEDIVE_REALTIME_HEADERS=
 # 可选：图像发送协议模式：buffer（input_image_buffer，默认）或 item（conversation.item.create input_image）
-# WINDDIVE_REALTIME_IMAGE_MODE=buffer
+# LITEDIVE_REALTIME_IMAGE_MODE=buffer
 
 # ==========================================
 # 2. 独立通用 LLM 协处理器 API（可选，完全独立于上方 Realtime 配置）
 #    支持任意 OpenAI 兼容 Chat Completions 接口（云端 / OpenRouter / 本地 SGLang / vLLM / Ollama）
 # ==========================================
-WINDDIVE_LLM_ENABLED=1
-WINDDIVE_LLM_BASE_URL=https://your-llm-host/v1
-WINDDIVE_LLM_API_KEY=sk-你的LLM密钥
-WINDDIVE_LLM_MODEL=你的写作与代码模型名
+LITEDIVE_LLM_ENABLED=1
+LITEDIVE_LLM_BASE_URL=https://your-llm-host/v1
+LITEDIVE_LLM_API_KEY=sk-你的LLM密钥
+LITEDIVE_LLM_MODEL=你的写作与代码模型名
 # 可选：思考模式参数风格：none（默认，通用兼容）/ enable_thinking / reasoning_effort
-# WINDDIVE_LLM_THINKING_PARAM=none
+# LITEDIVE_LLM_THINKING_PARAM=none
 # 可选：自定义 LLM 请求头（JSON 格式）
-# WINDDIVE_LLM_HEADERS=
+# LITEDIVE_LLM_HEADERS=
 
 # ==========================================
 # 3. 语音、降噪与安全偏好（均为可选项）
 # ==========================================
-# WINDDIVE_VAD_TYPE=semantic_vad            # semantic_vad（默认）或 server_vad
-# WINDDIVE_AUDIO_NOISE_REDUCTION=near_field # near_field（默认）/ far_field / none
-# WINDDIVE_TTS=local                        # local（默认，系统原生零费用）/ cloud（Realtime 云端语音）/ off
-# WINDDIVE_VOICE=                           # 播报音色名（本地如 Tingting，云端留空用默认）
-# WINDDIVE_VIDEO_COMPACT=                   # 可选 none / normal（仅兼容服务端生效）
-# WINDDIVE_PTT=0                            # 设为 1 默认开启按键说话
-# WINDDIVE_TRANSCRIPT=0                     # 设为 1 开启旁路 ASR 调试字幕（需同时配置 WINDDIVE_ASR_MODEL）
-# WINDDIVE_ASR_MODEL=                       # 可选旁路转写模型名
-# WINDDIVE_NOISE_GATE=1                     # 设为 0 关闭本地高通滤波与噪底门控
-# WINDDIVE_NOISE_PROFILE=standard           # 降噪防误触档位：off / quiet / standard（默认）/ office
-# WINDDIVE_MOUSE_TAKEOVER=1                 # 设为 0 关闭抢鼠标自动让权
-# WINDDIVE_MOUSE_TAKEOVER_PX=90             # 触发抢鼠标让权的位移阈值（逻辑像素，默认 90）
-# WINDDIVE_PRIVACY_SHIELD=1                 # 设为 0 关闭敏感窗口隐私护盾
-# WINDDIVE_PRIVACY_KEYWORDS=                # 额外自定义隐私避让词（逗号分隔，也可在灵动岛右键菜单可视化编辑）
-# WINDDIVE_IDLE_SLEEP_SECONDS=300           # 连续无指令自动休眠秒数（默认 300，设为 0 关闭）
+# LITEDIVE_VAD_TYPE=semantic_vad            # semantic_vad（默认）或 server_vad
+# LITEDIVE_AUDIO_NOISE_REDUCTION=near_field # near_field（默认）/ far_field / none
+# LITEDIVE_TTS=local                        # local（默认，系统原生零费用）/ cloud（Realtime 云端语音）/ off
+# LITEDIVE_VOICE=                           # 播报音色名（本地如 Tingting，云端留空用默认）
+# LITEDIVE_VIDEO_COMPACT=                   # 可选 none / normal（仅兼容服务端生效）
+# LITEDIVE_PTT=0                            # 设为 1 默认开启按键说话
+# LITEDIVE_TRANSCRIPT=0                     # 设为 1 开启旁路 ASR 调试字幕（需同时配置 LITEDIVE_ASR_MODEL）
+# LITEDIVE_ASR_MODEL=                       # 可选旁路转写模型名
+# LITEDIVE_NOISE_GATE=1                     # 设为 0 关闭本地高通滤波与噪底门控
+# LITEDIVE_NOISE_PROFILE=standard           # 降噪防误触档位：off / quiet / standard（默认）/ office
+# LITEDIVE_MOUSE_TAKEOVER=1                 # 设为 0 关闭抢鼠标自动让权
+# LITEDIVE_MOUSE_TAKEOVER_PX=90             # 触发抢鼠标让权的位移阈值（逻辑像素，默认 90）
+# LITEDIVE_PRIVACY_SHIELD=1                 # 设为 0 关闭敏感窗口隐私护盾
+# LITEDIVE_PRIVACY_KEYWORDS=                # 额外自定义隐私避让词（逗号分隔，也可在灵动岛右键菜单可视化编辑）
+# LITEDIVE_IDLE_SLEEP_SECONDS=300           # 连续无指令自动休眠秒数（默认 300，设为 0 关闭）
 ```
 
 ### 4. 系统权限配置
@@ -156,7 +156,7 @@ WINDDIVE_LLM_MODEL=你的写作与代码模型名
   - *音频提示*：部分 3.5mm 有线耳机存在模拟地线串音导致视频人声串入麦克风；如遇此现象，可在 macOS 声音设置中将「输入」设为内置麦克风、「输出」保持耳机，或右键灵动岛切到「办公」降噪档位 / 开启「按键说话」。
 - **Windows**：
   1. 确保系统「隐私与安全性 → 麦克风」允许桌面应用访问。
-  2. 如需操控管理员权限软件，请以管理员身份运行终端启动 WindDive。
+  2. 如需操控管理员权限软件，请以管理员身份运行终端启动 LiteDive。
 
 ### 5. 启动方式
 
@@ -165,8 +165,8 @@ WINDDIVE_LLM_MODEL=你的写作与代码模型名
 一键检查凭证、系统权限、麦克风与本地语音，并验证截屏耗时、WebSocket 握手和首字推理延迟（TTFT）：
 
 ```bash
-python -m winddive doctor
-python -m winddive probe
+python -m litedive doctor
+python -m litedive probe
 ```
 
 #### ② 语音操控模式（默认模式）
@@ -175,10 +175,10 @@ python -m winddive probe
 
 ```bash
 # 常规启动（语音操控）
-python -m winddive
+python -m litedive
 
-# 开启旁路字幕日志排错（需在 .env 配置 WINDDIVE_ASR_MODEL）
-python -m winddive --transcript
+# 开启旁路字幕日志排错（需在 .env 配置 LITEDIVE_ASR_MODEL）
+python -m litedive --transcript
 ```
 
 语音模式快捷键与灵动岛 HUD 操作：
@@ -191,23 +191,23 @@ python -m winddive --transcript
 | 按住 `右 Option`（Mac）/ `右 Alt`（Win）或 `Ctrl + Shift + Space` | — | 开启按键说话（PTT）时按住收音、松开发送 |
 | — | **左键拖拽胶囊** | 自由移动灵动岛位置并自动记住 |
 | — | **右键点击胶囊** | 打开控制中心（实时开关 PTT / TTS / 4 档降噪 / 隐私护盾与避让词 / 抢鼠标让权 / 切屏 / 休眠 / 体检 / 查看今日 Token 用量） |
-| — | 最右侧 `×` 图标 | 退出 WindDive |
+| — | 最右侧 `×` 图标 | 退出 LiteDive |
 
 #### ③ 查看本地 API Token 用量统计
 
 每次语音会话结束后会自动在日志末尾打印本次 `[Usage]` Token 汇总，并累计写入 `.local/usage.jsonl`，随时可查看报表：
 
 ```bash
-python -m winddive usage
+python -m litedive usage
 # 指定查看最近 30 天
-python -m winddive usage --days 30
+python -m litedive usage --days 30
 ```
 
 #### ④ 常用命令行参数
 
 | 参数 | 说明 |
 | :--- | :--- |
-| `--transcript` | 开启旁路 ASR 字幕日志（需配置 `WINDDIVE_ASR_MODEL`，默认关闭） |
+| `--transcript` | 开启旁路 ASR 字幕日志（需配置 `LITEDIVE_ASR_MODEL`，默认关闭） |
 | `--ptt` | 开启按键说话（按住右 Option / 右 Alt 或 `Ctrl+Shift+Space` 说话，松开后自动提交） |
 | `--tts {local,cloud}` | 语音播报后端：`local`（默认，系统原生零费用播报）或 `cloud`（Realtime 云端语音） |
 | `--no-speak` | 关闭语音播报 |

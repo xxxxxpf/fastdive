@@ -241,9 +241,9 @@ def _get_mac_sck_handler_cls() -> Any:
     SCStreamOutput = objc.protocolNamed("SCStreamOutput")
     SCStreamDelegate = objc.protocolNamed("SCStreamDelegate")
 
-    class _WindDiveSCKHandler(NSObject, protocols=[SCStreamOutput, SCStreamDelegate]):
+    class _LiteDiveSCKHandler(NSObject, protocols=[SCStreamOutput, SCStreamDelegate]):
         def init(self):
-            self = objc.super(_WindDiveSCKHandler, self).init()
+            self = objc.super(_LiteDiveSCKHandler, self).init()
             if self is None:
                 return None
             self.lock = threading.Lock()
@@ -290,7 +290,7 @@ def _get_mac_sck_handler_cls() -> Any:
                 self.stopped = True
                 self.last_error = str(error) if error is not None else "stream stopped"
 
-    _MAC_SCK_HANDLER_CLS = _WindDiveSCKHandler
+    _MAC_SCK_HANDLER_CLS = _LiteDiveSCKHandler
     return _MAC_SCK_HANDLER_CLS
 
 

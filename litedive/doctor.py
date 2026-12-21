@@ -1,15 +1,15 @@
 """Preflight environment doctor (fast 1s checks + optional PySide6 setup guide).
 
 Checks essentials before starting voice control:
-1. Realtime API credentials (WINDDIVE_REALTIME_URL + WINDDIVE_REALTIME_API_KEY / MODEL)
-2. Independent LLM co-processor configuration (optional: WINDDIVE_LLM_BASE_URL / API_KEY / MODEL)
+1. Realtime API credentials (LITEDIVE_REALTIME_URL + LITEDIVE_REALTIME_API_KEY / MODEL)
+2. Independent LLM co-processor configuration (optional: LITEDIVE_LLM_BASE_URL / API_KEY / MODEL)
 3. Screen recording permission / native GPU capture (macOS ScreenCaptureKit / Windows DXGI dxcam)
 4. Accessibility / input control permission (macOS AXIsProcessTrusted / Windows SendInput)
 5. Default microphone availability (sounddevice input query)
 6. Local OS TTS voice readiness (macOS `say` / Windows PowerShell SAPI)
 
 Silent when everything passes; pops up a clean dark PySide6 guide when a critical item is missing
-or when launched explicitly via `python -m winddive doctor` / HUD right-click menu.
+or when launched explicitly via `python -m litedive doctor` / HUD right-click menu.
 """
 
 from __future__ import annotations
@@ -114,7 +114,7 @@ def run_preflight_checks(cfg: Config) -> list[CheckResult]:
                 "llm",
                 "独立 LLM 协处理器",
                 "warn",
-                "未配置（可选，配置 WINDDIVE_LLM_BASE_URL / MODEL / API_KEY 可启用后台写作/写代码）",
+                "未配置（可选，配置 LITEDIVE_LLM_BASE_URL / MODEL / API_KEY 可启用后台写作/写代码）",
             )
         )
 
@@ -231,13 +231,13 @@ def has_critical_issues(results: list[CheckResult]) -> bool:
 
 def format_doctor_report(results: list[CheckResult]) -> str:
     icons = {"ok": "✓", "warn": "!", "error": "✗"}
-    lines = ["WindDive 启动环境体检报告："]
+    lines = ["LiteDive 启动环境体检报告："]
     for r in results:
         lines.append(f"  [{icons.get(r.status, '?')}] {r.title:<12} : {r.detail}")
     if has_critical_issues(results):
         lines.append("提示：存在未通过项，请按上述指引补齐后再开始语音操控。")
     else:
-        lines.append("全部关键检查通过，可以流畅使用 WindDive！")
+        lines.append("全部关键检查通过，可以流畅使用 LiteDive！")
     return "\n".join(lines)
 
 
@@ -267,7 +267,7 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     font_family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 
     dlg = QDialog()
-    dlg.setWindowTitle("WindDive 环境体检与快速配置")
+    dlg.setWindowTitle("LiteDive 环境体检与快速配置")
     dlg.setFixedWidth(540)
     dlg.setStyleSheet(
         f"""
@@ -331,7 +331,7 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     root_layout.setContentsMargins(20, 18, 20, 18)
     root_layout.setSpacing(12)
 
-    title_lbl = QLabel("WindDive 启动环境体检")
+    title_lbl = QLabel("LiteDive 启动环境体检")
     title_lbl.setFont(QFont(font_family, 15, QFont.Weight.Bold))
     sub_lbl = QLabel("自动检测 Realtime / LLM 凭证、系统权限、麦克风与本地语音，绿色即就绪。")
     sub_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
@@ -355,34 +355,34 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     cfg0 = Config.load(root=root_dir)
 
     rt_url_input = QLineEdit()
-    rt_url_input.setPlaceholderText("WINDDIVE_REALTIME_URL (wss://.../realtime)")
+    rt_url_input.setPlaceholderText("LITEDIVE_REALTIME_URL (wss://.../realtime)")
     if cfg0.realtime_url:
         rt_url_input.setText(cfg0.realtime_url)
 
     rt_key_input = QLineEdit()
-    rt_key_input.setPlaceholderText("WINDDIVE_REALTIME_API_KEY (sk-...)")
+    rt_key_input.setPlaceholderText("LITEDIVE_REALTIME_API_KEY (sk-...)")
     rt_key_input.setEchoMode(QLineEdit.EchoMode.Password)
     if cfg0.api_key:
         rt_key_input.setText(cfg0.api_key)
 
     rt_model_input = QLineEdit()
-    rt_model_input.setPlaceholderText("WINDDIVE_REALTIME_MODEL (可选，若 URL 已含 model= 可留空)")
+    rt_model_input.setPlaceholderText("LITEDIVE_REALTIME_MODEL (可选，若 URL 已含 model= 可留空)")
     if cfg0.model:
         rt_model_input.setText(cfg0.model)
 
     llm_url_input = QLineEdit()
-    llm_url_input.setPlaceholderText("WINDDIVE_LLM_BASE_URL (可选，独立 OpenAI 兼容 https://.../v1)")
+    llm_url_input.setPlaceholderText("LITEDIVE_LLM_BASE_URL (可选，独立 OpenAI 兼容 https://.../v1)")
     if cfg0.llm_base_url:
         llm_url_input.setText(cfg0.llm_base_url)
 
     llm_key_input = QLineEdit()
-    llm_key_input.setPlaceholderText("WINDDIVE_LLM_API_KEY (可选)")
+    llm_key_input.setPlaceholderText("LITEDIVE_LLM_API_KEY (可选)")
     llm_key_input.setEchoMode(QLineEdit.EchoMode.Password)
     if cfg0.llm_api_key:
         llm_key_input.setText(cfg0.llm_api_key)
 
     llm_model_input = QLineEdit()
-    llm_model_input.setPlaceholderText("WINDDIVE_LLM_MODEL (可选)")
+    llm_model_input.setPlaceholderText("LITEDIVE_LLM_MODEL (可选)")
     if cfg0.llm_model:
         llm_model_input.setText(cfg0.llm_model)
 
@@ -402,7 +402,7 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     btn_row = QHBoxLayout()
     recheck_btn = QPushButton("重新检测")
     close_btn = QPushButton("退出" if allow_continue else "关闭")
-    continue_btn = QPushButton("继续启动 WindDive")
+    continue_btn = QPushButton("继续启动 LiteDive")
     continue_btn.setObjectName("Primary")
     btn_row.addWidget(recheck_btn)
     btn_row.addStretch(1)
@@ -460,12 +460,12 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     def on_save_env() -> None:
         updates: dict[str, str] = {}
         for k, widget in (
-            ("WINDDIVE_REALTIME_URL", rt_url_input),
-            ("WINDDIVE_REALTIME_API_KEY", rt_key_input),
-            ("WINDDIVE_REALTIME_MODEL", rt_model_input),
-            ("WINDDIVE_LLM_BASE_URL", llm_url_input),
-            ("WINDDIVE_LLM_API_KEY", llm_key_input),
-            ("WINDDIVE_LLM_MODEL", llm_model_input),
+            ("LITEDIVE_REALTIME_URL", rt_url_input),
+            ("LITEDIVE_REALTIME_API_KEY", rt_key_input),
+            ("LITEDIVE_REALTIME_MODEL", rt_model_input),
+            ("LITEDIVE_LLM_BASE_URL", llm_url_input),
+            ("LITEDIVE_LLM_API_KEY", llm_key_input),
+            ("LITEDIVE_LLM_MODEL", llm_model_input),
         ):
             val = widget.text().strip()
             if val:

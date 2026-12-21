@@ -1,4 +1,4 @@
-"""Minimal CLI entrypoint for WindDive (voice / probe / usage / doctor)."""
+"""Minimal CLI entrypoint for LiteDive (voice / probe / usage / doctor)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 from .actuator import make_actuator
 from .config import Config
 from .doctor import format_doctor_report, has_critical_issues, run_preflight_checks, show_doctor_dialog
-from .engine import WindDiveEngine
+from .engine import LiteDiveEngine
 from .hud import HudController
 from .prefs import save_prefs
 from .screen import NativeScreen
@@ -337,7 +337,7 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
     loop = asyncio.get_running_loop()
     hud_enabled = not args.no_hud
     hud: HudController | None = None
-    engine_ref: list[WindDiveEngine] = []
+    engine_ref: list[LiteDiveEngine] = []
 
     def _on_toggle_mute() -> None:
         if engine_ref:
@@ -461,7 +461,7 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
                 halo_xy=halo_xy,
             )
 
-    engine = WindDiveEngine(
+    engine = LiteDiveEngine(
         cfg,
         screen,
         actuator,
@@ -521,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-    parser = argparse.ArgumentParser(prog="winddive", description="WindDive — 跨平台语音桌面操控助手")
+    parser = argparse.ArgumentParser(prog="litedive", description="LiteDive — 跨平台语音桌面操控助手")
     parser.add_argument(
         "mode",
         nargs="?",
@@ -536,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-hud", action="store_true", help="关闭顶置悬浮状态胶囊与全局热键")
     parser.add_argument("--no-llm", action="store_true", help="关闭独立 LLM 流式写作/写代码协处理器")
     parser.add_argument("--ptt", action="store_true", help="开启按键说话（按住右 Option / 右 Alt 或 Ctrl+Shift+Space 说话）")
-    parser.add_argument("--transcript", action="store_true", help="开启旁路 ASR 字幕日志（需配置 WINDDIVE_ASR_MODEL，默认关闭）")
+    parser.add_argument("--transcript", action="store_true", help="开启旁路 ASR 字幕日志（需配置 LITEDIVE_ASR_MODEL，默认关闭）")
     parser.add_argument("--no-noise-gate", action="store_true", help="关闭本地 100Hz 高通滤波与噪底门控")
     parser.add_argument("--noise-profile", choices=("off", "quiet", "standard", "office"), default="", help="本地降噪防误触档位（默认 standard）")
     parser.add_argument("--no-mouse-takeover", action="store_true", help="关闭抢鼠标自动让权机制")

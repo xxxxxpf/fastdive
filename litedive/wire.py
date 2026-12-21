@@ -39,7 +39,7 @@ PCM_AUDIO_FORMAT = {
     }
 }
 
-_SILENT_LOG = logging.Logger("winddive.wire")
+_SILENT_LOG = logging.Logger("litedive.wire")
 _SILENT_LOG.disabled = True
 
 
@@ -204,7 +204,7 @@ class RealtimeWire:
                 )
             ):
                 # Non-fatal race if server VAD auto-committed, overlapped, or L0 canceled before response.created
-                return {"type": "winddive.ignored_error", "detail": detail}
+                return {"type": "litedive.ignored_error", "detail": detail}
             if any(
                 k in low
                 for k in (
@@ -214,7 +214,7 @@ class RealtimeWire:
                 )
             ):
                 # Recoverable content moderation false-positive on a frame/utterance: never tear down the WS
-                return {"type": "winddive.content_filtered", "detail": detail}
+                return {"type": "litedive.content_filtered", "detail": detail}
             if any(t in low for t in ("quota", "balance", "arrear", "rate limit", "insufficient")):
                 raise WireError(f"API 额度不足或限流: {detail}")
             if "audio buffer" in low:

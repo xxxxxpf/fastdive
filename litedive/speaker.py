@@ -4,7 +4,7 @@
   * macOS: native `say` with automatic Chinese voice detection (e.g. Tingting).
   * Windows: single persistent PowerShell `.NET System.Speech.Synthesis.SpeechSynthesizer` worker
     with Base64 UTF-8 framing (zero cold-start per utterance, instant SpeakAsyncCancelAll barge-in).
-- CloudSpeaker (optional via --tts cloud / WINDDIVE_TTS=cloud): dedicated OpenAI-compatible Realtime
+- CloudSpeaker (optional via --tts cloud / LITEDIVE_TTS=cloud): dedicated OpenAI-compatible Realtime
   text->24kHz PCM streaming WebSocket for natural neural voice output.
 """
 
@@ -30,7 +30,7 @@ _SPEAKER_INSTRUCTIONS = (
     "你是极速桌面助手的语音播报声道。用自然清晰、略偏快的语速，"
     "把用户发来的文字原样朗读出来，绝不拖音、不寒暄、不加词、不解释。"
 )
-_SILENT_LOG = logging.Logger("winddive.speaker")
+_SILENT_LOG = logging.Logger("litedive.speaker")
 _SILENT_LOG.disabled = True
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
@@ -254,7 +254,7 @@ class CloudSpeaker:
         self._thread: threading.Thread | None = None
 
         if self.enabled:
-            self._thread = threading.Thread(target=self._run_thread, name="winddive-cloud-tts", daemon=True)
+            self._thread = threading.Thread(target=self._run_thread, name="litedive-cloud-tts", daemon=True)
             self._thread.start()
             self._ready.wait(timeout=2.0)
 
@@ -568,7 +568,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $s.Rate = 2
-$reqVoice = $env:WINDDIVE_LOCAL_VOICE
+$reqVoice = $env:LITEDIVE_LOCAL_VOICE
 if ($reqVoice) {
     try { $s.SelectVoice($reqVoice) } catch {}
 } else {
@@ -660,7 +660,7 @@ class LocalSpeaker:
         if self.enabled:
             if sys.platform == "darwin":
                 self._mac_voice = _detect_mac_voice(cfg.tts_voice)
-                self._thread = threading.Thread(target=self._run_mac_worker, name="winddive-local-tts", daemon=True)
+                self._thread = threading.Thread(target=self._run_mac_worker, name="litedive-local-tts", daemon=True)
                 self._thread.start()
             elif sys.platform == "win32":
                 self._ensure_win_proc()
@@ -701,7 +701,7 @@ class LocalSpeaker:
 
                 env = dict(os.environ)
                 if self.cfg.tts_voice:
-                    env["WINDDIVE_LOCAL_VOICE"] = self.cfg.tts_voice
+                    env["LITEDIVE_LOCAL_VOICE"] = self.cfg.tts_voice
                 encoded = base64.b64encode(_WIN_TTS_SCRIPT.encode("utf-16-le")).decode("ascii")
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._win_proc = subprocess.Popen(

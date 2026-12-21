@@ -1,7 +1,7 @@
 """Zero-dependency standalone OpenAI-compatible async streaming LLM co-processor.
 
-Designed as WindDive's independent "Slow-Brain" content generator paired with any Realtime "Fast-Eye":
-- Completely decoupled from the Realtime endpoint and credentials (`LLMConfig` / `WINDDIVE_LLM_*`).
+Designed as LiteDive's independent "Slow-Brain" content generator paired with any Realtime "Fast-Eye":
+- Completely decoupled from the Realtime endpoint and credentials (`LLMConfig` / `LITEDIVE_LLM_*`).
 - Works with any OpenAI-compatible Chat Completions SSE endpoint (cloud APIs, OpenRouter, local vLLM/SGLang/Ollama).
 - Starts streaming immediately in a background thread when the main engine emits `llm [mode] "prompt"`.
 - Optionally attaches the latest 1024px screenshot so multimodal LLMs can read emails, docs, or code errors directly.
@@ -28,28 +28,28 @@ from .usage import UsageTracker
 
 _SYSTEM_PROMPTS: dict[str, str] = {
     "text": (
-        "你是 WindDive 的专业中文/英文写作助手，负责直接生成可立刻粘贴到文档、邮件、聊天框或笔记里的最终正文。\n"
+        "你是 LiteDive 的专业中文/英文写作助手，负责直接生成可立刻粘贴到文档、邮件、聊天框或笔记里的最终正文。\n"
         "严格要求：\n"
         "1. 直接输出正文内容，严禁任何开场寒暄（如“好的”“以下是为您准备的”）或结尾客套话（如“希望对您有帮助”）。\n"
         "2. 除非用户明确要求 Markdown，否则使用干净的纯文本分段排版（不要使用 **加粗**、### 标题符号或多余代码围栏）。\n"
         "3. 如果附带了用户当前屏幕截图，请结合屏幕里的邮件、文档、页面或上下文准确起草内容。"
     ),
     "screen": (
-        "你是 WindDive 的看屏写作与分析助手，负责根据用户当前屏幕截图直接产出可立刻粘贴的最终正文（如邮件回复、页面总结、文档改写或报错修复建议）。\n"
+        "你是 LiteDive 的看屏写作与分析助手，负责根据用户当前屏幕截图直接产出可立刻粘贴的最终正文（如邮件回复、页面总结、文档改写或报错修复建议）。\n"
         "严格要求：\n"
         "1. 紧扣截图中的真实内容起草，不编造截图中不存在的事实。\n"
         "2. 直接输出正文内容，严禁任何开场寒暄或结尾客套话。\n"
         "3. 除非明确要求 Markdown，否则使用干净的纯文本分段排版。"
     ),
     "think": (
-        "你是 WindDive 的深度分析与长文写作助手，负责产出结构严谨、观点扎实、可直接粘贴使用的最终正文。\n"
+        "你是 LiteDive 的深度分析与长文写作助手，负责产出结构严谨、观点扎实、可直接粘贴使用的最终正文。\n"
         "严格要求：\n"
         "1. 直接输出正文，严禁开场寒暄或结尾客套。\n"
         "2. 除非明确要求 Markdown，否则使用清晰自然的纯文本分段与序号排版。\n"
         "3. 若附带屏幕截图，请基于截图中的真实内容进行分析或起草，不要编造未出现的事实。"
     ),
     "code": (
-        "你是 WindDive 的专业代码生成助手，负责产出可直接粘贴到 IDE 或直接保存运行的完整代码。\n"
+        "你是 LiteDive 的专业代码生成助手，负责产出可直接粘贴到 IDE 或直接保存运行的完整代码。\n"
         "严格要求：\n"
         "1. 只输出完整、规范、可直接运行的代码，不要在代码前后添加解释性废话。\n"
         "2. 保持规范缩进与必要简短注释。\n"
@@ -105,7 +105,7 @@ def normalize_llm_endpoint(base_url: str) -> str:
         return ""
     parsed = urlsplit(base)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("WINDDIVE_LLM_BASE_URL 必须是合法的 http:// 或 https:// 地址。")
+        raise ValueError("LITEDIVE_LLM_BASE_URL 必须是合法的 http:// 或 https:// 地址。")
     if base.endswith("/chat/completions"):
         return base
     return f"{base}/chat/completions"
@@ -145,13 +145,13 @@ class LLMConfig:
     def validate(self) -> None:
         ep = self.endpoint
         if not ep:
-            raise ValueError("请配置有效的 WINDDIVE_LLM_BASE_URL。")
+            raise ValueError("请配置有效的 LITEDIVE_LLM_BASE_URL。")
         if not (self.model or "").strip():
-            raise ValueError("请配置有效的 WINDDIVE_LLM_MODEL。")
+            raise ValueError("请配置有效的 LITEDIVE_LLM_MODEL。")
         key = (self.api_key or "").strip()
         if ep.startswith("https://"):
             if not key or not key.isascii() or not key.isprintable() or " " in key:
-                raise ValueError("请配置有效的 WINDDIVE_LLM_API_KEY。")
+                raise ValueError("请配置有效的 LITEDIVE_LLM_API_KEY。")
 
     @classmethod
     def load(cls, root: Path | None = None, **overrides: Any) -> "LLMConfig":
@@ -161,25 +161,25 @@ class LLMConfig:
         def get(name: str, default: str = "") -> str:
             return (os.environ.get(name) or dotenv.get(name) or default).strip()
 
-        raw_max = get("WINDDIVE_LLM_MAX_TOKENS")
+        raw_max = get("LITEDIVE_LLM_MAX_TOKENS")
         max_tokens = int(raw_max) if raw_max.isdigit() and int(raw_max) >= 256 else 4096
-        raw_timeout = get("WINDDIVE_LLM_TIMEOUT")
+        raw_timeout = get("LITEDIVE_LLM_TIMEOUT")
         try:
             timeout_s = max(5.0, float(raw_timeout)) if raw_timeout else 45.0
         except ValueError:
             timeout_s = 45.0
 
-        raw_tp = get("WINDDIVE_LLM_THINKING_PARAM", default="none").lower()
+        raw_tp = get("LITEDIVE_LLM_THINKING_PARAM", default="none").lower()
         thinking_param = raw_tp if raw_tp in ("none", "enable_thinking", "reasoning_effort") else "none"
 
         kwargs: dict[str, Any] = dict(
-            enabled=get("WINDDIVE_LLM_ENABLED", default="1").lower() not in ("0", "false", "no", "off"),
-            base_url=get("WINDDIVE_LLM_BASE_URL"),
-            api_key=get("WINDDIVE_LLM_API_KEY"),
-            model=get("WINDDIVE_LLM_MODEL"),
+            enabled=get("LITEDIVE_LLM_ENABLED", default="1").lower() not in ("0", "false", "no", "off"),
+            base_url=get("LITEDIVE_LLM_BASE_URL"),
+            api_key=get("LITEDIVE_LLM_API_KEY"),
+            model=get("LITEDIVE_LLM_MODEL"),
             max_tokens=max_tokens,
             timeout_s=timeout_s,
-            extra_headers=_parse_extra_headers(get("WINDDIVE_LLM_HEADERS")),
+            extra_headers=_parse_extra_headers(get("LITEDIVE_LLM_HEADERS")),
             thinking_param=thinking_param,
         )
         kwargs.update({k: v for k, v in overrides.items() if v is not None})
@@ -436,13 +436,13 @@ class StreamingLLMClient:
         self._active = job
 
         if not self.enabled:
-            job.mark_done(error="未启用或未配置独立的 LLM 端点/模型/API Key (WINDDIVE_LLM_*)")
+            job.mark_done(error="未启用或未配置独立的 LLM 端点/模型/API Key (LITEDIVE_LLM_*)")
             return job
 
         t = threading.Thread(
             target=self._run_stream,
             args=(job, image_jpeg),
-            name=f"winddive-llm-{job.job_id}",
+            name=f"litedive-llm-{job.job_id}",
             daemon=True,
         )
         t.start()

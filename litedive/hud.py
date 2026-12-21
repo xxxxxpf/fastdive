@@ -128,10 +128,10 @@ class GlobalHotkeys:
         target = self._run_win if sys.platform == "win32" else self._run_mac if sys.platform == "darwin" else None
         if target is None:
             return
-        self._thread = threading.Thread(target=target, name="winddive-hotkeys", daemon=True)
+        self._thread = threading.Thread(target=target, name="litedive-hotkeys", daemon=True)
         self._thread.start()
         if sys.platform == "win32" and self._on_ptt_change is not None:
-            self._ptt_thread = threading.Thread(target=self._run_win_ptt, name="winddive-ptt", daemon=True)
+            self._ptt_thread = threading.Thread(target=self._run_win_ptt, name="litedive-ptt", daemon=True)
             self._ptt_thread.start()
 
     def stop(self) -> None:
@@ -278,14 +278,14 @@ class HudController:
             return
         try:
             self._proc = subprocess.Popen(
-                [sys.executable, "-m", "winddive.hud"],
+                [sys.executable, "-m", "litedive.hud"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
             )
-            self._reader = threading.Thread(target=self._read_events, name="winddive-hud-io", daemon=True)
+            self._reader = threading.Thread(target=self._read_events, name="litedive-hud-io", daemon=True)
             self._reader.start()
         except Exception:
             self._proc = None
@@ -906,7 +906,7 @@ def _run_hud_process() -> int:
             # Header
             hdr = QHBoxLayout()
             hdr.setSpacing(6)
-            title = QLabel("WindDive 控制台")
+            title = QLabel("LiteDive 控制台")
             title.setStyleSheet("font-size: 12px; font-weight: bold; color: #F8FAFC;")
             self._cost_lbl = QLabel("今日 0 tok")
             self._cost_lbl.setObjectName("CostBadge")
@@ -1128,7 +1128,7 @@ def _run_hud_process() -> int:
         def _on_doctor_click(self) -> None:
             try:
                 subprocess.Popen(
-                    [sys.executable, "-m", "winddive.doctor"],
+                    [sys.executable, "-m", "litedive.doctor"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1551,19 +1551,19 @@ def _run_hud_process() -> int:
                 if is_confirm:
                     return "确认执行 (Ctrl+Shift+Y)", "#6EE7B7"
                 if st == "sleeping":
-                    return "点击唤醒 WindDive", "#6EE7B7"
+                    return "点击唤醒 LiteDive", "#6EE7B7"
                 return ("点击恢复麦克风" if self._muted else "点击静音麦克风"), "#CBD5E1"
             if hov == "stop":
                 if is_confirm:
                     return "取消该操作", "#FCA5A5"
                 if st == "sleeping":
-                    return "点击唤醒 WindDive", "#6EE7B7"
+                    return "点击唤醒 LiteDive", "#6EE7B7"
                 return ("点击继续 AI 接管" if self._paused else "急停并由人工接手"), "#CBD5E1"
             if hov == "quit":
-                return "退出 WindDive", "#FCA5A5"
+                return "退出 LiteDive", "#FCA5A5"
             label = _THEME.get(st, _THEME["listening"])["label"]
             detail = self._detail
-            sub = detail if (detail and detail != label) else "WindDive"
+            sub = detail if (detail and detail != label) else "LiteDive"
             if is_confirm and self._confirm_deadline > 0:
                 rem = max(0, int(math.ceil(self._confirm_deadline - time.monotonic())))
                 sub = f"{sub} ({rem}s)"
