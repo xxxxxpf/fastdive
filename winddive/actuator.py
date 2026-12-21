@@ -121,19 +121,31 @@ class WindowsActuator:
         "return": 0x0D,
         "tab": 0x09,
         "space": 0x20,
+        "spacebar": 0x20,
         "backspace": 0x08,
+        "bksp": 0x08,
         "delete": 0x2E,
+        "del": 0x2E,
         "forwarddelete": 0x2E,
+        "insert": 0x2D,
+        "ins": 0x2D,
         "esc": 0x1B,
         "escape": 0x1B,
         "home": 0x24,
         "end": 0x23,
         "pageup": 0x21,
+        "pgup": 0x21,
         "pagedown": 0x22,
+        "pgdn": 0x22,
+        "pgdown": 0x22,
         "left": 0x25,
+        "arrowleft": 0x25,
         "up": 0x26,
+        "arrowup": 0x26,
         "right": 0x27,
+        "arrowright": 0x27,
         "down": 0x28,
+        "arrowdown": 0x28,
         "ctrl": 0xA2,
         "control": 0xA2,
         "alt": 0xA4,
@@ -195,6 +207,7 @@ class WindowsActuator:
 
         self._takeover_px = max(20, int(takeover_px))
         self._last_agent_pos: tuple[int, int] | None = None
+        self._pre_move_pos: tuple[int, int] | None = None
         self._last_move_at: float = 0.0
         self._injecting_pointer: bool = False
         self._takeover = False
@@ -248,10 +261,13 @@ class WindowsActuator:
             return True
         if self._injecting_pointer:
             return False
-        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.14:
+        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.22:
             cx, cy = self._cursor_pos()
             ax, ay = self._last_agent_pos
             if math.hypot(cx - ax, cy - ay) > self._takeover_px:
+                # Ignore stale OS position if cursor never left pre-move coordinates
+                if self._pre_move_pos is not None and math.hypot(cx - self._pre_move_pos[0], cy - self._pre_move_pos[1]) <= 15:
+                    return False
                 self._takeover = True
                 return True
         return False
@@ -259,11 +275,13 @@ class WindowsActuator:
     def arm_takeover_baseline(self) -> None:
         if self._last_agent_pos is None and not self._injecting_pointer:
             self._last_agent_pos = self._cursor_pos()
+            self._pre_move_pos = None
             self._last_move_at = time.monotonic()
 
     def reset_takeover(self) -> None:
         self._takeover = False
         self._last_agent_pos = None
+        self._pre_move_pos = None
         self._last_move_at = 0.0
 
     def _send(self, items: list) -> None:
@@ -296,11 +314,13 @@ class WindowsActuator:
     def _move_to(self, x: int, y: int) -> None:
         self._injecting_pointer = True
         try:
+            self._pre_move_pos = self._cursor_pos()
             ax, ay = self._abs_coords(x, y)
             # MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
             self._send([self._mouse(0x0001 | 0x8000 | 0x4000, ax, ay)])
             time.sleep(0.012)
-            self._last_agent_pos = self._cursor_pos()
+            # Record commanded target coordinates directly (never stale pre-vsync _cursor_pos!)
+            self._last_agent_pos = (int(x), int(y))
             self._last_move_at = time.monotonic()
         finally:
             self._injecting_pointer = False
@@ -500,12 +520,14 @@ class MacOSActuator:
         "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
         "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
         "enter": 36, "return": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
-        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
-        "backspace": 51, "delete": 51, "esc": 53, "escape": 53, "forwarddelete": 117,
+        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "spacebar": 49, "`": 50,
+        "backspace": 51, "bksp": 51, "delete": 51, "del": 51, "esc": 53, "escape": 53,
+        "forwarddelete": 117, "insert": 114, "ins": 114,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
         "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-        "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
-        "left": 123, "right": 124, "down": 125, "up": 126,
+        "home": 115, "end": 119, "pageup": 116, "pgup": 116, "pagedown": 121, "pgdn": 121, "pgdown": 121,
+        "left": 123, "arrowleft": 123, "right": 124, "arrowright": 124,
+        "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126,
     }
     _MOD_FLAGS: dict[str, int] = {
         "shift": 0x00020000,
@@ -590,6 +612,7 @@ class MacOSActuator:
         self._natural_scroll = self._detect_natural_scroll()
         self._takeover_px = max(20, int(takeover_px))
         self._last_agent_pos: tuple[float, float] | None = None
+        self._pre_move_pos: tuple[float, float] | None = None
         self._last_move_at: float = 0.0
         self._injecting_pointer: bool = False
         self._takeover = False
@@ -625,10 +648,13 @@ class MacOSActuator:
             return True
         if self._injecting_pointer:
             return False
-        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.14:
+        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.22:
             cx, cy = self._cursor_pos()
             ax, ay = self._last_agent_pos
             if math.hypot(cx - ax, cy - ay) > self._takeover_px:
+                # Ignore stale OS position if cursor never left pre-move coordinates
+                if self._pre_move_pos is not None and math.hypot(cx - self._pre_move_pos[0], cy - self._pre_move_pos[1]) <= 15:
+                    return False
                 self._takeover = True
                 return True
         return False
@@ -636,11 +662,13 @@ class MacOSActuator:
     def arm_takeover_baseline(self) -> None:
         if self._last_agent_pos is None and not self._injecting_pointer:
             self._last_agent_pos = self._cursor_pos()
+            self._pre_move_pos = None
             self._last_move_at = time.monotonic()
 
     def reset_takeover(self) -> None:
         self._takeover = False
         self._last_agent_pos = None
+        self._pre_move_pos = None
         self._last_move_at = 0.0
 
     def _post(self, ev: int, tap: int = 0) -> None:
@@ -655,9 +683,10 @@ class MacOSActuator:
 
     def _mouse_event(self, ev_type: int, x: float, y: float, button: int = 0, click_state: int = 0) -> None:
         is_move = ev_type in (5, 6)  # MouseMoved / LeftMouseDragged
-        if is_move:
-            self._injecting_pointer = True
+        self._injecting_pointer = True
         try:
+            if is_move:
+                self._pre_move_pos = self._cursor_pos()
             ev = self._asvc.CGEventCreateMouseEvent(None, ev_type, self._CGPoint(x, y), button)
             if click_state:
                 # kCGMouseEventClickState = 1
@@ -665,11 +694,12 @@ class MacOSActuator:
             self._post(ev)
             if is_move:
                 time.sleep(0.008)
-                self._last_agent_pos = self._cursor_pos()
-                self._last_move_at = time.monotonic()
+            # Record exact commanded target coordinates so async WindowServer cursor latency
+            # never causes a false "mouse takeover" trigger 140ms later.
+            self._last_agent_pos = (round(x), round(y))
+            self._last_move_at = time.monotonic()
         finally:
-            if is_move:
-                self._injecting_pointer = False
+            self._injecting_pointer = False
 
     def _run_sync(self, action: Action, frame: CapturedFrame | None) -> ExecOutcome:
         if self.user_took_over():
@@ -747,6 +777,8 @@ class MacOSActuator:
                     buf = (ctypes.c_uint16 * 1)(unit)
                     for down in (True, False):
                         ev = self._asvc.CGEventCreateKeyboardEvent(None, 0, down)
+                        # Explicitly clear flags so residual Cmd/Ctrl from a prior shortcut never leaks in
+                        self._asvc.CGEventSetFlags(ev, 0)
                         self._asvc.CGEventKeyboardSetUnicodeString(ev, 1, buf)
                         self._post(ev)
                     time.sleep(0.004)
@@ -755,6 +787,8 @@ class MacOSActuator:
 
                 env = dict(_os.environ, LANG="zh_CN.UTF-8")
                 subprocess.run(["pbcopy"], input=args["text"].encode("utf-8"), check=True, env=env, timeout=3)
+                if self.user_took_over():
+                    return ExecOutcome(ok=False, note="检测到用户接管鼠标，已停止", takeover=True)
                 cmd_flag = self._MOD_FLAGS["cmd"]
                 cmd_kc = self._MOD_KCS["cmd"]
                 v_kc = self._KC["v"]
@@ -797,6 +831,8 @@ class MacOSActuator:
                 for mk in reversed(mod_kcs):
                     ev = self._asvc.CGEventCreateKeyboardEvent(None, mk, False)
                     self._post(ev)
+                if mod_kcs:
+                    time.sleep(0.015)
             elif op == "o":
                 raw_target = args["app"].strip()
                 parsed = urlsplit(raw_target)

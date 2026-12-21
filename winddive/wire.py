@@ -259,9 +259,20 @@ class RealtimeWire:
         if noise_reduction is not None:
             session_patch["audio"] = build_audio_config(self.cfg, noise_reduction=noise_reduction)
         async with self.writer:
+            if self._has_uncommitted_audio:
+                await self.send("input_audio_buffer.clear")
+                self._has_uncommitted_audio = False
             self._vad = new_vad
             self._vad_enabled = new_enabled
             await self.send("session.update", session=session_patch)
+
+    async def update_instructions(self, instructions: str) -> None:
+        """Refresh system instructions on a pre-warmed standby connection right at 0ms cutover."""
+        async with self.writer:
+            if self._has_uncommitted_audio:
+                await self.send("input_audio_buffer.clear")
+                self._has_uncommitted_audio = False
+            await self.send("session.update", session={"instructions": instructions})
 
     async def send_text(self, text: str) -> None:
         async with self.writer:
@@ -332,6 +343,9 @@ class RealtimeWire:
                 self.images_sent += 1
                 return
             if self._vad_enabled:
+                if self._has_uncommitted_audio:
+                    await self.send("input_audio_buffer.clear")
+                    self._has_uncommitted_audio = False
                 await self.send("session.update", session={"turn_detection": None})
             await self.send("input_audio_buffer.append", audio=SILENCE_200MS_B64)
             await self.send("input_image_buffer.append", image=b64)
@@ -375,6 +389,9 @@ class RealtimeWire:
                 await self.send("response.create")
                 return
             if self._vad_enabled:
+                if self._has_uncommitted_audio:
+                    await self.send("input_audio_buffer.clear")
+                    self._has_uncommitted_audio = False
                 await self.send("session.update", session={"turn_detection": None})
             if jpeg:
                 await self.send("input_audio_buffer.append", audio=SILENCE_200MS_B64)

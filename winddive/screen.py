@@ -18,7 +18,17 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-THUMB_SIZE = (96, 60)
+THUMB_SIZE = (640, 400)
+_LEGACY_THUMB_SIZE = (96, 60)
+
+
+def _infer_thumb_shape(buf_len: int) -> tuple[int, int] | None:
+    """Return (width, height) for a grayscale thumb buffer (supports current 640x400 and legacy 96x60)."""
+    if buf_len == THUMB_SIZE[0] * THUMB_SIZE[1]:
+        return THUMB_SIZE
+    if buf_len == _LEGACY_THUMB_SIZE[0] * _LEGACY_THUMB_SIZE[1]:
+        return _LEGACY_THUMB_SIZE
+    return None
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,59 @@ def changed_percent(a: bytes | None, b: bytes, pixel_tol: int = 12) -> float:
         return changed * 100.0 / len(b)
 
 
+def local_changed(
+    a: bytes | None,
+    b: bytes,
+    center_xy: tuple[int, int] | None,
+    *,
+    radius_norm: int = 50,
+    pixel_tol: int = 16,
+    min_connected_px: int = 6,
+) -> bool:
+    """Detect fine-grained local UI edits near `center_xy` (e.g. single-digit input, checkbox, focus ring).
+
+    Runs 100% locally on the 640x400 grayscale thumb (~0.18ms) and requires both 4-neighbor connectivity
+    and >=2px horizontal+vertical span so 1px blinking text cursors and distant clock ticks are ignored.
+    """
+    if a is None or center_xy is None or len(a) != len(b):
+        return False
+    shape = _infer_thumb_shape(len(a))
+    if shape is None:
+        return False
+    tw, th = shape
+    cx = max(0, min(tw - 1, round(int(center_xy[0]) * (tw - 1) / 1000.0)))
+    cy = max(0, min(th - 1, round(int(center_xy[1]) * (th - 1) / 1000.0)))
+    rx = max(4, round(radius_norm * tw / 1000.0))
+    ry = max(4, round(radius_norm * th / 1000.0))
+    x0, x1 = max(0, cx - rx), min(tw, cx + rx + 1)
+    y0, y1 = max(0, cy - ry), min(th, cy + ry + 1)
+    if x1 <= x0 + 2 or y1 <= y0 + 2:
+        return False
+    try:
+        import numpy as np
+
+        pa = np.frombuffer(a, dtype=np.uint8).reshape((th, tw))[y0:y1, x0:x1].astype(np.int16)
+        pb = np.frombuffer(b, dtype=np.uint8).reshape((th, tw))[y0:y1, x0:x1].astype(np.int16)
+        mask = np.abs(pa - pb) > pixel_tol
+        if not mask.any():
+            return False
+        nbr = np.zeros_like(mask, dtype=np.uint8)
+        nbr[1:, :] += mask[:-1, :]
+        nbr[:-1, :] += mask[1:, :]
+        nbr[:, 1:] += mask[:, :-1]
+        nbr[:, :-1] += mask[:, 1:]
+        clean = mask & (nbr >= 1)
+        ys, xs = np.nonzero(clean)
+        min_px = max(2, round(min_connected_px * (tw / float(THUMB_SIZE[0]))))
+        if xs.size < min_px:
+            return False
+        span_x = int(xs.max() - xs.min() + 1)
+        span_y = int(ys.max() - ys.min() + 1)
+        return span_x >= 2 and span_y >= 2
+    except ImportError:
+        return False
+
+
 def changed_region_box(
     a: bytes | None,
     b: bytes,
@@ -75,13 +138,15 @@ def changed_region_box(
 ) -> tuple[int, int, int, int] | None:
     """Return padded normalized (x0, y0, x1, y1) if a click opened a compact local popup/dropdown/menu.
 
-    Runs in <0.5ms on 96x60 grayscale thumbs; returns None for full-page navigations, tiny single-cell
+    Runs locally in <0.5ms on grayscale thumbs; returns None for full-page navigations, tiny single-cell
     changes (handled by Micro-Change Auto-Zoom), or scattered noise.
     """
-    tw, th = THUMB_SIZE
-    expected = tw * th
-    if a is None or len(a) != expected or len(b) != expected:
+    if a is None or len(a) != len(b):
         return None
+    shape = _infer_thumb_shape(len(a))
+    if shape is None:
+        return None
+    tw, th = shape
     try:
         import numpy as np
 
@@ -98,7 +163,8 @@ def changed_region_box(
         nbr[:, :-1] += mask[:, 1:]
         clean = mask & (nbr >= 1)
         ys, xs = np.nonzero(clean)
-        if xs.size < 16:
+        min_px = max(16, int(16 * (tw * th) / 5760))
+        if xs.size < min_px:
             return None
 
         x0 = int(xs.min() * 1000 // tw)
@@ -794,8 +860,9 @@ class NativeScreen:
                 return self._thumb_cache
         import cv2
 
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        thumb = cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).tobytes()
+        # Resize first with INTER_LINEAR (~0.11ms for 640x400 vs ~5ms for 96x60 gray+INTER_AREA)
+        small = cv2.resize(bgr, THUMB_SIZE, interpolation=cv2.INTER_LINEAR)
+        thumb = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).tobytes()
         with self._thumb_lock:
             self._thumb_cache = thumb
             self._thumb_seq = seq
@@ -1442,6 +1509,13 @@ class ChangeGate:
             latest_frame = await asyncio.to_thread(source.grab, marker)
             return latest_frame.thumb
 
+        def _is_changed(ref: bytes | None, cur: bytes) -> bool:
+            if ref is None:
+                return False
+            if changed_percent(ref, cur) >= self.threshold:
+                return True
+            return marker is not None and local_changed(ref, cur, marker)
+
         prev_thumb = baseline_thumb
         first_change_at: float | None = None
         calm_since: float | None = None
@@ -1450,16 +1524,12 @@ class ChangeGate:
 
         while True:
             now = time.perf_counter()
-            if (
-                first_change_at is None
-                and baseline_thumb is not None
-                and changed_percent(baseline_thumb, cur_thumb) >= self.threshold
-            ):
+            if first_change_at is None and _is_changed(baseline_thumb, cur_thumb):
                 first_change_at = now
 
-            step_diff = changed_percent(prev_thumb, cur_thumb)
+            step_moving = _is_changed(prev_thumb, cur_thumb)
             if first_change_at is not None:
-                if step_diff < self.threshold:
+                if not step_moving:
                     if calm_since is None:
                         calm_since = now
                     if (now - calm_since) * 1000.0 >= settle_ms:
@@ -1477,9 +1547,7 @@ class ChangeGate:
             await asyncio.sleep(poll_interval_s)
             cur_thumb = await _poll_thumb()
 
-        changed = first_change_at is not None or (
-            baseline_thumb is not None and changed_percent(baseline_thumb, cur_thumb) >= self.threshold
-        )
+        changed = first_change_at is not None or _is_changed(baseline_thumb, cur_thumb)
         if latest_frame is None or callable(thumb_fn):
             box = None
             if changed and use_active_window:
@@ -1492,7 +1560,5 @@ class ChangeGate:
             else:
                 latest_frame = await asyncio.to_thread(source.grab, marker)
         self.last_pushed_thumb = latest_frame.thumb
-        changed = changed or (
-            baseline_thumb is not None and changed_percent(baseline_thumb, latest_frame.thumb) >= self.threshold
-        )
+        changed = changed or _is_changed(baseline_thumb, latest_frame.thumb)
         return latest_frame, changed, (time.perf_counter() - started) * 1000.0

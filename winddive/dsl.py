@@ -87,6 +87,38 @@ DANGEROUS_OPEN_APPS = frozenset(
 TERMINAL_OPS = frozenset({"done", "ask", "stop", "ignore"})
 POINTER_OPS = frozenset({"c", "dc", "rc", "m", "d", "s"})
 
+_KEY_ALIASES: dict[str, str] = {
+    "arrowup": "up",
+    "arrowdown": "down",
+    "arrowleft": "left",
+    "arrowright": "right",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
+    "pgdown": "pagedown",
+    "del": "delete",
+    "bksp": "backspace",
+    "spacebar": "space",
+    "ins": "insert",
+}
+
+_INLINE_NEXT_OPS = frozenset(
+    {
+        "c", "dc", "rc", "m", "d", "s", "z", "scr", "t", "p", "k", "o", "w",
+        "llm", "flush", "read", "say", "confirm", "done", "ask", "stop", "ignore",
+        "click", "double_click", "right_click", "move", "drag", "scroll", "zoom",
+        "type", "paste", "key", "press", "open", "wait", "finish", "clarify",
+    }
+)
+
+
+def _normalize_key_chord(raw: str) -> str:
+    """Normalize key aliases (e.g. arrowup -> up, pgdn -> pagedown) and collapse spaces around '+'."""
+    compact = re.sub(r"\s*\+\s*", "+", _unquote(raw).strip().lower()).replace(" ", "")
+    if not compact:
+        return ""
+    parts = [_KEY_ALIASES.get(p, p) for p in compact.split("+") if p]
+    return "+".join(parts)
+
 
 @dataclass(frozen=True)
 class Action:
@@ -149,10 +181,10 @@ def _unquote_multiline(text: str) -> str:
 
 
 def _has_unclosed_paste(buf: str) -> bool:
-    """Return True if buf begins a `p "..."` / `paste "..."` whose closing quote hasn't arrived yet."""
+    """Return True if buf begins a `p "..."` or `t "..."` whose closing quote hasn't arrived yet."""
     s = buf.lstrip()
     s = re.sub(r"^(?:[-*•>]\s+|\d+[.)]\s+)", "", s).lstrip()
-    m = re.match(r"^(?:p|paste)\s+\"", s, re.I)
+    m = re.match(r"^(?:p|paste|t|type)\s+\"", s, re.I)
     if not m:
         return False
     i = m.end()
@@ -276,6 +308,14 @@ def parse_line(raw_line: str) -> Action | None:
             return None
 
         if op == "t":
+            if "\n" in rest or "\r" in rest or "\\n" in rest:
+                text = _unquote_multiline(rest)
+                if not text:
+                    return None
+                if "\n" in text:
+                    preview = text.replace("\n", "\\n")[:60]
+                    return Action("p", {"text": text[:4000]}, f'p "{preview}"')
+                return Action("t", {"text": text[:1000]}, line)
             text = _unquote(rest)
             if not text:
                 return None
@@ -289,10 +329,10 @@ def parse_line(raw_line: str) -> Action | None:
             return Action("p", {"text": text[:4000]}, f'p "{preview}"')
 
         if op == "k":
-            chord = _unquote(rest).lower().replace(" ", "")
+            chord = _normalize_key_chord(rest)
             if not chord:
                 return None
-            return Action("k", {"keys": chord}, line)
+            return Action("k", {"keys": chord}, f"k {chord}")
 
         if op == "o":
             app = _unquote(rest).strip()
@@ -340,6 +380,52 @@ def parse_line(raw_line: str) -> Action | None:
     except ValueError:
         return None
     return None
+
+
+def parse_line_multi(raw_line: str) -> list[Action]:
+    """Parse a DSL line, gracefully splitting accidental single-line glued commands.
+
+    Examples:
+      `k up k up`          -> [Action('k', {'keys': 'up'}), Action('k', {'keys': 'up'})]
+      `k enter c 58 400`   -> [Action('k', {'keys': 'enter'}), Action('c', {'x': 58, 'y': 400})]
+      `c 39 408 k up`      -> [Action('c', {'x': 39, 'y': 408}), Action('k', {'keys': 'up'})]
+    Quoted text ops (`t`, `p`, `o`, `llm`, `say`, `done`, `ask`, `stop`, `read`, `confirm`) are never split.
+    """
+    line = raw_line.strip()
+    if not line or line.startswith("#") or line.startswith("```"):
+        return []
+    line = re.sub(r"^(?:[-*•>]\s+|\d+[.)]\s+)", "", line).strip()
+    if not line:
+        return []
+
+    parts = line.split(None, 1)
+    op = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if op in ("k", "key", "press") and rest:
+        collapsed = re.sub(r"\s*\+\s*", "+", rest)
+        toks = collapsed.split()
+        if len(toks) >= 2 and toks[1].lower() in _INLINE_NEXT_OPS:
+            first = parse_line(f"k {toks[0]}")
+            tail = parse_line_multi(" ".join(toks[1:]))
+            return ([first] if first else []) + tail
+
+    if op in ("c", "dc", "rc", "m", "z", "click", "double_click", "right_click", "move", "zoom") and rest:
+        m = re.match(r"^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+([a-z_]+(?:\s+.*)?)$", rest, re.I)
+        if m and m.group(3).split(None, 1)[0].lower() in _INLINE_NEXT_OPS:
+            first = parse_line(f"{op} {m.group(1)} {m.group(2)}")
+            tail = parse_line_multi(m.group(3))
+            return ([first] if first else []) + tail
+
+    if op in ("w", "wait") and rest:
+        m = re.match(r"^(\d+)\s+([a-z_]+(?:\s+.*)?)$", rest, re.I)
+        if m and m.group(2).split(None, 1)[0].lower() in _INLINE_NEXT_OPS:
+            first = parse_line(f"w {m.group(1)}")
+            tail = parse_line_multi(m.group(2))
+            return ([first] if first else []) + tail
+
+    single = parse_line(line)
+    return [single] if single else []
 
 
 def _parse_llm(rest: str, raw_line: str) -> Action | None:
@@ -432,9 +518,9 @@ class StreamDSLParser:
         while "\n" in self._buf:
             if _has_unclosed_paste(self._buf):
                 break
-            # If a multi-line `p "..."` just closed, split at the newline AFTER the closing quote.
+            # If a multi-line `p "..."` or `t "..."` just closed, split at the newline AFTER the closing quote.
             s_lead = re.sub(r"^(?:[-*•>]\s+|\d+[.)]\s+)", "", self._buf.lstrip()).lstrip()
-            if re.match(r"^(?:p|paste)\s+\"", s_lead, re.I):
+            if re.match(r"^(?:p|paste|t|type)\s+\"", s_lead, re.I):
                 start_q = self._buf.find('"')
                 idx = start_q + 1
                 while idx < len(self._buf):
@@ -450,11 +536,12 @@ class StreamDSLParser:
                 line, self._buf = self._buf[:nl], self._buf[nl + 1 :]
             else:
                 line, self._buf = self._buf.split("\n", 1)
-            act = self._consume(line)
-            if act:
+            for act in self._consume(line):
                 actions.append(act)
                 if self.halted:
                     break
+            if self.halted:
+                break
         return actions
 
     def flush(self) -> list[Action]:
@@ -463,17 +550,17 @@ class StreamDSLParser:
             return []
         line = self._buf
         self._buf = ""
-        act = self._consume(line)
-        return [act] if act else []
+        return self._consume(line)
 
-    def _consume(self, line: str) -> Action | None:
-        act = parse_line(line)
-        if not act:
-            return None
-        self.emitted += 1
-        if act.is_terminal or act.op in ("confirm", "flush", "read", "scr") or self.emitted >= self.max_actions:
-            self.halted = True
-        return act
+    def _consume(self, line: str) -> list[Action]:
+        out: list[Action] = []
+        for act in parse_line_multi(line):
+            self.emitted += 1
+            out.append(act)
+            if act.is_terminal or act.op in ("confirm", "flush", "read", "scr") or self.emitted >= self.max_actions:
+                self.halted = True
+                break
+        return out
 
 
 _FORBIDDEN_WRITE_PARTS = frozenset({".ssh", ".gnupg", ".aws", ".git"})

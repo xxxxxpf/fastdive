@@ -113,9 +113,10 @@ class Config:
     # Confirm-Before-Commit gate for irreversible actions (auto-cancels on timeout)
     confirm_enabled: bool = True
     confirm_timeout_s: float = 15.0
-    # Session handoff proactively keeps KV context compact (0ms pre-warmed cutover keeps TTFT fast)
+    # Session handoff proactively keeps KV context compact (0ms pre-warmed cutover after task ends & idle)
     handoff_after_seconds: float = 180.0
-    handoff_after_images: int = 12
+    handoff_after_images: int = 24
+    handoff_idle_seconds: float = 5.0
     # Idle auto-sleep disconnects Realtime WebSocket after inactivity (0 = disabled)
     idle_sleep_seconds: float = 300.0
     # Audio / VAD (semantic_vad + near_field server noise reduction + snappy 340ms endpointing)

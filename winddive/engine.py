@@ -96,10 +96,10 @@ k tab
 t "10"
 k enter
 3. 点表格单元格或密集小图标看不清边界时，先发 z X Y 放大 3 倍看清 25 格细刻度再精准点击，绝不盲点覆盖表头！操作表格（Excel/WPS/Numbers 等）时：① 绝不要在全屏图里把盲点单元格 c X Y 和粘贴 p / 输入 t 合并在同一轮盲贴，先单点定位或 z 放大，核对左上角名称框（如 A1/A2）和左侧行号无误后再写；② 精确定位单元格优先用快捷键跳转（如 Excel 按 k ctrl+g 输入 A1 再 k enter）；③ 选列与向下复制多行优先用键盘相对操作（k shift+right 选列、k {_MOD}+c 复制、k down 换下一行、k {_MOD}+v 粘贴），不要全屏用鼠标猜行高拖拽！
-4. {_DIALOG_PATH_HINT}
+4. {_DIALOG_PATH_HINT} 填写数字输入框（如人数/数量）直接点进框内用 k {_MOD}+a 再 t "数字" 覆写，严禁去点极小的 ▲▼ 微调箭头；下拉菜单优先展开看清选项再点或用 k down/k up + k enter。
 5. 普通下滑/向下翻用 s 500 500 5，微调下滑用 s 500 500 2，上滑/向上翻用 s 500 500 -5，微调上滑用 s 500 500 -2（必须写齐 3 个整数，严禁只写 s 500 500，严禁擅自按 k end 或 k home 跳到最底/最顶，除非用户明确说滑到底部或回到顶部）；若网页底部有“下一页”分页按钮且用户说“下一页/第二页”，优先直接点击该按钮；在 Finder 或桌面若双击图标只选中未打开，直接发 k cmd+o 立刻打开。
 6. 严格每行只写 1 条指令，绝不把多条指令写在同一行；明确向你问候只需输出 1 行 done "你好，请说"，禁止同时输出 say 和 done；若是旁人聊天、视频背景声或无关杂音，只输出 1 行 ignore 静默忽略。
-7. 同一动作连续 2 次无效、出现 A↔B 循环或用户反馈“没运行/没打开/没生效”时，严禁原样重做，必须先用 z X Y 放大查看报错或换新路径（如终端被日志占用时新建独立终端，缺依赖则先安装）；运行程序或执行关键操作后，必须肉眼确认目标窗口弹出或终端无报错才允许发 done。
+7. 同一动作连续 2 次无效、出现 A↔B 循环或用户反馈“没运行/没打开/没生效”时，严禁原样重做，必须先用 z X Y 放大查看报错或换新路径（如终端被日志占用时新建独立终端，缺依赖则先安装）；比较最便宜/最贵/全部结果时，先看清分类筛选或翻完所有页再操作；运行程序、修正错误或执行关键操作后，必须肉眼确认结果已达成才允许发 done，严禁未实际操作就谎报“已完成/已纠正”。
 8. 【双脑写作/写代码分工与衔接铁律】：
    - 凡需撰写长文/邮件正文/周报/文章/总结/文案/翻译（预计>40字）、编写或修复代码、或看屏幕内容起草回复/报告，必须调用 llm（常规长文用 llm，写代码用 llm code，看屏回复/总结用 llm screen，深度方案用 llm think），严禁自己用 t/p 硬拼长文！
    - 短输入（搜索词、网址、文件名、≤30字简短回复、表格单个格、用户逐字口述原话）和纯界面操作严禁调用 llm，直接用 t/p/k/c。
@@ -185,9 +185,6 @@ class _RepeatGuard:
                     "严禁原样重做，请先用 z X Y 放大查看终端/报错区域，或换新终端/新路径"
                 )
             return f"已拦截循环动作 ({action.summary()})，禁止再重复或来回点击，请换路径或用快捷键"
-        self._blocked_keys.clear()
-        self._rejected_clicks.clear()
-        self._rejection_summary = ""
 
         if action.op in ("t", "s"):
             self._last_key = ""
@@ -202,7 +199,7 @@ class _RepeatGuard:
             return f"已拦截连续第 {self._count} 次重复动作 ({action.summary()})，必须立刻换其他路径或用 z X Y 放大核对"
         return None
 
-    def finish_batch(self, actions: list[Action], *, changed: bool = True) -> str | None:
+    def finish_batch(self, actions: list[Action], *, changed: bool = True, any_ok: bool = True) -> str | None:
         """Record a completed turn's action batch; arm hard-block on A->A repeats or A->B->A->B ping-pong.
 
         Consecutive scrolling (`s`) that visibly moves the page (`changed=True`) is always allowed
@@ -210,14 +207,20 @@ class _RepeatGuard:
         """
         if not actions:
             return None
+        if not any_ok:
+            # A failed/blocked turn must never wipe existing loop blocks or pollute batch history
+            return None
         if changed and all(a.op == "s" for a in actions):
             self._last_batch_sig = ""
             self._batch_count = 0
+            self._blocked_keys.clear()
+            self._rejected_clicks.clear()
+            self._rejection_summary = ""
             return None
         sig = "|".join(self._action_key(a) for a in actions)
         first_key = self._action_key(actions[0])
         self._recent_batches.append((sig, first_key))
-        if len(self._recent_batches) > 6:
+        if len(self._recent_batches) > 8:
             self._recent_batches.pop(0)
 
         if sig == self._last_batch_sig:
@@ -242,6 +245,26 @@ class _RepeatGuard:
             if b1[0] == b4[0] and b2[0] == b5[0] and b3[0] == b6[0] and len({b1[0], b2[0], b3[0]}) >= 2:
                 self._blocked_keys = {b1[1], b2[1], b3[1]}
                 return "警告：检测到 3 步循环重复，已禁止再重复这组操作，请立刻换其他方法或快捷键"
+
+        # Detect 4-cycle loop: A -> B -> C -> D -> A -> B -> C -> D
+        if len(self._recent_batches) >= 8:
+            r = self._recent_batches[-8:]
+            if all(r[i][0] == r[i + 4][0] for i in range(4)) and len({r[i][0] for i in range(4)}) >= 2:
+                self._blocked_keys = {r[i][1] for i in range(4)}
+                return "警告：检测到 4 步循环重复，已禁止再重复这组操作，请换位置（如点输入框右侧/用 k tab 或 k cmd+a）或询问用户"
+
+        # Detect hotspot oscillation within recent 6 batches (e.g. A -> B -> A -> C -> A)
+        if len(self._recent_batches) >= 5:
+            win = self._recent_batches[-6:]
+            if sum(1 for item in win if item[0] == sig) >= 3:
+                self._blocked_keys = {first_key}
+                return "警告：最近 6 步内同一操作反复触发却未完成目标，已拦截该热点动作，请换其他入口（如点控件右侧、用 k tab / k cmd+a 或询问用户）"
+
+        # Only lift active loop/rejection blocks once a genuinely new action succeeds AND changes the screen
+        if changed and first_key not in self._blocked_keys:
+            self._blocked_keys.clear()
+            self._rejected_clicks.clear()
+            self._rejection_summary = ""
         return None
 
 
@@ -952,6 +975,23 @@ class WindDiveEngine:
             return job.status_brief()
         return None
 
+    @staticmethod
+    def _to_global_action(act: Action, frame: CapturedFrame | None) -> Action:
+        """Project ROI-local pointer coordinates to full-monitor 0..1000 coordinates for loop tracking."""
+        if frame is None or frame.roi is None:
+            return act
+        if act.op in ("c", "dc", "rc", "m", "z") and "x" in act.args and "y" in act.args:
+            gx, gy = resolve_norm(int(act.args["x"]), int(act.args["y"]), frame)
+            return Action(act.op, {**act.args, "x": gx, "y": gy}, f"{act.op} {gx} {gy}")
+        if act.op == "s" and "x" in act.args and "y" in act.args:
+            gx, gy = resolve_norm(int(act.args["x"]), int(act.args["y"]), frame)
+            return Action("s", {**act.args, "x": gx, "y": gy}, f"s {gx} {gy} {act.args.get('dy', 0)}")
+        if act.op == "d" and all(k in act.args for k in ("x1", "y1", "x2", "y2")):
+            gx1, gy1 = resolve_norm(int(act.args["x1"]), int(act.args["y1"]), frame)
+            gx2, gy2 = resolve_norm(int(act.args["x2"]), int(act.args["y2"]), frame)
+            return Action("d", {"x1": gx1, "y1": gy1, "x2": gx2, "y2": gy2}, f"d {gx1} {gy1} {gx2} {gy2}")
+        return act
+
     async def _run_action(self, act: Action, frame: CapturedFrame) -> ExecOutcome:
         """Handle 3x zoom, background LLM start/flush/read, click markers, and anti-loop guard."""
         if act.op == "llm":
@@ -961,7 +1001,7 @@ class WindDiveEngine:
         if act.op == "read":
             return await self._execute_read(act)
 
-        loop_err = self._repeat_guard.check_and_record(act)
+        loop_err = self._repeat_guard.check_and_record(self._to_global_action(act, frame))
         if loop_err:
             self.on_log(f"[Guard] {loop_err}")
             return ExecOutcome(ok=False, note=loop_err)
@@ -1109,15 +1149,15 @@ class WindDiveEngine:
                 )
                 return frame, True, settle_ms + zoom_ms, note
 
-            # Delta-Box Auto-Zoom: if a pure click opened a compact dropdown/context menu/gallery
+            # Delta-Box Auto-Zoom: if the last action was a click and opened a compact dropdown/context menu
             # near the click point (2%..45% area), crop & upscale it to 1024px HD automatically!
+            last_non_wait = next((a for a in reversed(actions) if a.op != "w"), None)
             if (
                 self.cfg.auto_zoom_on_miss
                 and not self._just_auto_zoomed
                 and base_thumb
-                and actions
-                and any(a.op in ("c", "dc", "rc") for a in actions)
-                and all(a.op in ("c", "dc", "rc", "m", "w") for a in actions)
+                and last_non_wait is not None
+                and last_non_wait.op in ("c", "dc", "rc")
                 and callable(getattr(self.screen, "grab_region", None))
             ):
                 pop_box = changed_region_box(base_thumb, frame.thumb, click_xy=self._last_click)
@@ -1236,10 +1276,11 @@ class WindDiveEngine:
         first_connect = True
         standby_cm: AbstractAsyncContextManager[RealtimeWire] | None = None
         standby_wire: RealtimeWire | None = None
+        standby_mem_snapshot = ""
         standby_task: asyncio.Task[tuple[AbstractAsyncContextManager[RealtimeWire], RealtimeWire]] | None = None
 
         async def _close_standby() -> None:
-            nonlocal standby_cm, standby_wire, standby_task
+            nonlocal standby_cm, standby_wire, standby_task, standby_mem_snapshot
             if standby_task is not None:
                 if not standby_task.done():
                     standby_task.cancel()
@@ -1256,6 +1297,10 @@ class WindDiveEngine:
                     pass
                 standby_cm = None
                 standby_wire = None
+            standby_mem_snapshot = ""
+
+        def _format_handoff_memory() -> str:
+            return "最近对话与结果:\n" + "\n".join(voice_trail[-8:]) if voice_trail else ""
 
         async def _open_standby(mem_snapshot: str) -> tuple[AbstractAsyncContextManager[RealtimeWire], RealtimeWire]:
             cm = self.wire_factory(self._effective_wire_cfg(), self._build_instructions(mem_snapshot), True)
@@ -1269,11 +1314,14 @@ class WindDiveEngine:
                 handoff_requested = asyncio.Event()
                 sleep_requested = asyncio.Event()
                 user_speaking = False
+                awaiting_response = False
+                awaiting_since = 0.0
                 committing_turn = False
                 turn_active = False
                 last_activity_at = time.monotonic()
                 last_image_pushed_at = 0.0
                 consecutive_ignores = 0
+                ignore_bloat_due = False
 
                 active_cm: AbstractAsyncContextManager[RealtimeWire] | None = None
                 try:
@@ -1289,6 +1337,14 @@ class WindDiveEngine:
                         active_cm, wire = standby_cm, standby_wire
                         standby_cm, standby_wire = None, None
                         hot_switched = True
+                        if handoff_memory != standby_mem_snapshot:
+                            upd_ins = getattr(wire, "update_instructions", None)
+                            if callable(upd_ins):
+                                try:
+                                    await upd_ins(instructions)
+                                except Exception:
+                                    pass
+                        standby_mem_snapshot = ""
                     else:
                         active_cm = self.wire_factory(self._effective_wire_cfg(), instructions, True)
                         wire = await active_cm.__aenter__()
@@ -1344,7 +1400,7 @@ class WindDiveEngine:
                             return False
 
                         async def audio_pump() -> None:
-                            nonlocal latest_frame, last_activity_at
+                            nonlocal latest_frame, last_activity_at, awaiting_response, awaiting_since
                             ptt_silence_chunks = max(16, int((self.cfg.vad_silence_ms + 180) // 20))
                             silence_20ms = bytes(AUDIO_CHUNK_BYTES)
                             while not self._cancel.is_set() and not handoff_requested.is_set() and not sleep_requested.is_set():
@@ -1369,8 +1425,11 @@ class WindDiveEngine:
                                         commit_fn = getattr(wire, "commit_audio_and_request", None)
                                         if callable(commit_fn):
                                             committed = await commit_fn()
-                                            if committed and self._pending_confirm is None and self._privacy_reason is None:
-                                                self.on_status("thinking", "思考中")
+                                            if committed:
+                                                awaiting_response = True
+                                                awaiting_since = time.monotonic()
+                                                if self._pending_confirm is None and self._privacy_reason is None:
+                                                    self.on_status("thinking", "思考中")
                                         else:
                                             for _ in range(ptt_silence_chunks):
                                                 if self._ptt_active or self._cancel.is_set():
@@ -1383,7 +1442,7 @@ class WindDiveEngine:
                                 audio_started.set()
 
                         async def screen_pump() -> None:
-                            nonlocal latest_frame, standby_task, after_heal, reconnect_attempts, last_activity_at, last_image_pushed_at
+                            nonlocal latest_frame, standby_task, standby_mem_snapshot, after_heal, reconnect_attempts, last_activity_at, last_image_pushed_at, awaiting_response, ignore_bloat_due, consecutive_ignores
                             # Push only 1 initial frame on normal connect; after an abnormal reconnect,
                             # skip pushing the cached frame (which may have triggered a content filter)
                             # and wait for the next speech_started / PTT press / resume to capture fresh.
@@ -1437,12 +1496,17 @@ class WindDiveEngine:
                                 near_limit = (
                                     (self.cfg.handoff_after_images >= 6 and wire.images_sent >= self.cfg.handoff_after_images - 4)
                                     or (self.cfg.handoff_after_seconds >= 30.0 and wire.age_seconds >= self.cfg.handoff_after_seconds - 20.0)
+                                    or ignore_bloat_due
                                 )
                                 if near_limit and standby_task is None and standby_cm is None:
-                                    mem = "最近对话与操作:\n" + "\n".join(voice_trail[-6:]) if voice_trail else ""
-                                    standby_task = asyncio.create_task(_open_standby(mem))
+                                    standby_mem_snapshot = _format_handoff_memory()
+                                    standby_task = asyncio.create_task(_open_standby(standby_mem_snapshot))
+                                # Auto-expire stale awaiting_response (e.g. spurious VAD trigger with no reply)
+                                if awaiting_response and not user_speaking and not turn_active and (time.monotonic() - awaiting_since) >= 10.0:
+                                    awaiting_response = False
                                 if (
                                     user_speaking
+                                    or awaiting_response
                                     or committing_turn
                                     or turn_active
                                     or self._paused
@@ -1451,16 +1515,23 @@ class WindDiveEngine:
                                     or self._llm.has_running_job()
                                 ):
                                     continue
+                                idle_for = time.monotonic() - last_activity_at
                                 if (
                                     self.cfg.idle_sleep_seconds > 0
-                                    and (time.monotonic() - last_activity_at) >= self.cfg.idle_sleep_seconds
+                                    and idle_for >= self.cfg.idle_sleep_seconds
                                 ):
                                     self.on_log(
                                         f"[Sleep] 连续 {self.cfg.idle_sleep_seconds:.0f}s 无指令，自动断开云端连接进入低功耗休眠（零费用）"
                                     )
                                     sleep_requested.set()
                                     return
-                                if wire.needs_handoff:
+                                if (wire.needs_handoff or ignore_bloat_due) and idle_for >= self.cfg.handoff_idle_seconds:
+                                    if ignore_bloat_due:
+                                        self.on_log(
+                                            f"[CostGuard] 连续 {consecutive_ignores} 轮杂音 ignore，闲置 {idle_for:.1f}s 后静默清理会话以节省输入 Token"
+                                        )
+                                        consecutive_ignores = 0
+                                        ignore_bloat_due = False
                                     handoff_requested.set()
                                     return
 
@@ -1507,7 +1578,7 @@ class WindDiveEngine:
                                     armed = False
 
                         async def receiver_loop() -> None:
-                            nonlocal latest_frame, user_speaking, committing_turn, turn_active, reconnect_attempts, last_activity_at, last_image_pushed_at, consecutive_ignores
+                            nonlocal latest_frame, user_speaking, awaiting_response, awaiting_since, committing_turn, turn_active, reconnect_attempts, last_activity_at, last_image_pushed_at, consecutive_ignores, ignore_bloat_due
                             parser: StreamDSLParser | None = None
                             turn_executed: list[str] = []
                             turn_actions: list[Action] = []
@@ -1625,7 +1696,11 @@ class WindDiveEngine:
                                     return
                                 latest_frame = fresh
                                 self.on_log(f"[Voice:next] settle={settle_ms:.0f}ms changed={changed} | {summary}")
-                                batch_warn = self._repeat_guard.finish_batch(actions, changed=changed) if actions else None
+                                batch_warn = (
+                                    self._repeat_guard.finish_batch(actions, changed=changed, any_ok=not skip_settle)
+                                    if actions
+                                    else None
+                                )
                                 if batch_warn:
                                     self._force_fullscreen_once = True
                                     self.on_log(f"[Guard] {batch_warn}")
@@ -1781,17 +1856,22 @@ class WindDiveEngine:
                                     if kind == "winddive.ignored_error":
                                         self.on_log(f"[Wire:warn] 已忽略瞬时缓冲冲突: {msg.get('detail', '')}")
                                         turn_active = False
+                                        awaiting_response = False
                                         continue
                                     if kind == "winddive.content_filtered":
                                         self.on_log(f"[Wire:warn] 服务端内容审核拦截，已跳过本帧继续聆听: {msg.get('detail', '')}")
                                         parser = None
                                         turn_active = False
+                                        awaiting_response = False
                                         turn_started = 0.0
+                                        last_activity_at = time.monotonic()
                                         if not self._paused and self._pending_confirm is None:
                                             self._restore_idle_status()
                                         continue
                                     if kind == "input_audio_buffer.speech_started":
                                         user_speaking = True
+                                        awaiting_response = True
+                                        awaiting_since = time.monotonic()
                                         last_activity_at = time.monotonic()
                                         if self._pending_confirm is not None:
                                             # Voice mode confirm gate is strictly physical (HUD ✓/✗ or Ctrl+Shift+Y/X)
@@ -1845,6 +1925,9 @@ class WindDiveEngine:
                                         )
                                     elif kind == "input_audio_buffer.speech_stopped":
                                         user_speaking = False
+                                        awaiting_response = True
+                                        awaiting_since = time.monotonic()
+                                        last_activity_at = time.monotonic()
                                         turn_started = time.perf_counter()
                                         if self._pending_confirm is None and self._privacy_reason is None:
                                             self.on_status("thinking", "思考中")
@@ -1915,14 +1998,18 @@ class WindDiveEngine:
                                                 turn_terminal = True
                                                 if act.op == "ignore":
                                                     turn_was_ignore = True
+                                                elif act.op in ("done", "ask") and act.args.get("text"):
+                                                    lbl = "助手完成" if act.op == "done" else "助手询问"
+                                                    voice_trail.append(f"{lbl}: {str(act.args['text'])[:80]}")
                                                 parser.halted = True
                                                 break
                                             elif note:
+                                                g_act = self._to_global_action(act, latest_frame)
                                                 turn_executed.append(note)
-                                                turn_actions.append(act)
+                                                turn_actions.append(g_act)
                                                 if act_ok:
                                                     turn_any_ok = True
-                                                    current_task_actions.append(act)
+                                                    current_task_actions.append(g_act)
                                                 if not act_ok or act.op == "z":
                                                     # Stop remaining dependent actions in this batch on failure or zoom
                                                     parser.halted = True
@@ -1950,6 +2037,9 @@ class WindDiveEngine:
                                                 turn_terminal = True
                                                 if act.op == "ignore":
                                                     turn_was_ignore = True
+                                                elif act.op in ("done", "ask") and act.args.get("text"):
+                                                    lbl = "助手完成" if act.op == "done" else "助手询问"
+                                                    voice_trail.append(f"{lbl}: {str(act.args['text'])[:80]}")
                                                 parser.halted = True
                                                 break
                                             elif note:
@@ -2008,12 +2098,10 @@ class WindDiveEngine:
                                             else:
                                                 consecutive_failed_turns = 0
                                             summary = "; ".join(turn_executed)
-                                            if summary:
-                                                voice_trail.append(f"动作: {summary[:120]}")
-                                            elif turn_pending_flush is not None:
-                                                voice_trail.append(f"动作: {turn_pending_flush.summary()[:120]}")
-                                            elif turn_pending_read is not None:
-                                                voice_trail.append(f"动作: {turn_pending_read.summary()[:120]}")
+                                            if turn_actions:
+                                                semantic_acts = [a.summary() for a in turn_actions if a.op in ("o", "llm", "flush", "read")]
+                                                if semantic_acts:
+                                                    voice_trail.append("执行: " + "; ".join(semantic_acts)[:100])
                                             continuation = asyncio.create_task(
                                                 continue_after_action(
                                                     voice_step_epoch,
@@ -2031,28 +2119,19 @@ class WindDiveEngine:
                                         else:
                                             consecutive_failed_turns = 0
                                             turn_active = False
+                                            awaiting_response = False
+                                            last_activity_at = time.monotonic()
                                             if turn_was_ignore:
                                                 consecutive_ignores += 1
+                                                if consecutive_ignores >= 3 and wire.images_sent >= 6:
+                                                    ignore_bloat_due = True
                                             elif turn_terminal:
                                                 consecutive_ignores = 0
+                                                ignore_bloat_due = False
                                             if turn_terminal:
                                                 self.actuator.reset_takeover()
                                                 if not self._paused and self._pending_confirm is None:
                                                     self._restore_idle_status()
-                                            ignore_bloat = consecutive_ignores >= 3 and wire.images_sent >= 6
-                                            if (
-                                                (wire.needs_handoff or ignore_bloat)
-                                                and not user_speaking
-                                                and self._pending_confirm is None
-                                                and not self._llm.has_running_job()
-                                            ):
-                                                if ignore_bloat:
-                                                    self.on_log(
-                                                        f"[CostGuard] 连续 {consecutive_ignores} 轮杂音 ignore，提前触发 0ms 会话清理以节省输入 Token"
-                                                    )
-                                                    consecutive_ignores = 0
-                                                handoff_requested.set()
-                                                return
                             finally:
                                 if not watcher_task.done():
                                     watcher_task.cancel()
@@ -2101,9 +2180,9 @@ class WindDiveEngine:
                             latest_frame = None
                             continue
                         if handoff_requested.is_set() and not self._cancel.is_set():
-                            handoff_memory = "最近对话与操作:\n" + "\n".join(voice_trail[-6:])
+                            handoff_memory = _format_handoff_memory()
                             self.on_log(
-                                f"[Handoff] 语音会话已达 {wire.images_sent} 帧 / {wire.age_seconds:.0f}s，空闲静默切入新会话"
+                                f"[Handoff] 语音会话已达 {wire.images_sent} 帧 / {wire.age_seconds:.0f}s，任务闲置满 {self.cfg.handoff_idle_seconds:.0f}s，静默切入新会话"
                             )
                             continue
                         if mic_exhausted or self._cancel.is_set():
@@ -2119,7 +2198,7 @@ class WindDiveEngine:
                         raise
                     after_heal = True
                     backoff = min(4.0, 0.25 * (2 ** (reconnect_attempts - 1)))
-                    handoff_memory = "最近对话与操作:\n" + "\n".join(voice_trail[-6:]) if voice_trail else ""
+                    handoff_memory = _format_handoff_memory()
                     self.on_status("thinking", "断线自愈重连中...")
                     self.on_log(f"[Voice:heal] 捕获瞬时断连 ({exc})，{backoff:.2f}s 后自动无感重连 ({reconnect_attempts}/6)")
                     await asyncio.sleep(backoff)
