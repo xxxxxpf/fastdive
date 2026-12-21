@@ -1,11 +1,11 @@
-"""FastDive: ultra-low-latency full-duplex voice desktop agent on Bailian Qwen3.8-Omni-Flash-Realtime."""
+"""WindDive: cross-platform voice desktop control assistant."""
 
 from .actuator import Actuator, DryRunActuator, make_actuator
 from .config import Config
 from .dsl import Action, StreamDSLParser
-from .engine import FastDiveEngine
-from .llm import LLMJob, StreamingLLMClient
-from .screen import CapturedFrame, ChangeGate, MssScreen
+from .engine import WindDiveEngine
+from .llm import LLMConfig, LLMJob, StreamingLLMClient
+from .screen import CapturedFrame, ChangeGate, NativeScreen
 from .speaker import CloudSpeaker, LocalSpeaker, NullSpeaker, Speaker, make_speaker
 from .usage import UsageTracker
 from .wire import RealtimeWire, open_wire
@@ -18,16 +18,17 @@ __all__ = [
     "CloudSpeaker",
     "Config",
     "DryRunActuator",
-    "FastDiveEngine",
+    "LLMConfig",
     "LLMJob",
     "LocalSpeaker",
-    "MssScreen",
+    "NativeScreen",
     "NullSpeaker",
     "RealtimeWire",
     "Speaker",
     "StreamDSLParser",
     "StreamingLLMClient",
     "UsageTracker",
+    "WindDiveEngine",
     "make_actuator",
     "make_speaker",
     "open_wire",

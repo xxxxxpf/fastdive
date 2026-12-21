@@ -1,4 +1,4 @@
-"""Minimal CLI entrypoint for FastDive (voice / probe / usage)."""
+"""Minimal CLI entrypoint for WindDive (voice / probe / usage / doctor)."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from pathlib import Path
 from .actuator import make_actuator
 from .config import Config
 from .doctor import format_doctor_report, has_critical_issues, run_preflight_checks, show_doctor_dialog
-from .engine import FastDiveEngine
+from .engine import WindDiveEngine
 from .hud import HudController
 from .prefs import save_prefs
-from .screen import MssScreen
+from .screen import NativeScreen
 from .speaker import NullSpeaker, make_speaker
 from .usage import UsageTracker, format_usage_report
 from .wire import AUDIO_CHUNK_BYTES, BLOCK_SAMPLES, RATE, open_wire
@@ -27,7 +27,7 @@ LOG_PATH = Path(__file__).resolve().parent.parent / "last_run.log"
 
 
 class SessionLogger:
-    """Tee every CLI line to stdout and fastdive/last_run.log (line-buffered, Ctrl+C safe)."""
+    """Tee every CLI line to stdout and last_run.log (line-buffered, Ctrl+C safe)."""
 
     def __init__(self, path: Path = LOG_PATH) -> None:
         self.path = path
@@ -236,13 +236,16 @@ async def mic_stream(
 
 
 async def run_probe(cfg: Config, log=print) -> int:
-    """Measure real handshake + image commit + TTFT latency against Bailian Realtime."""
-    screen = MssScreen(max_edge=cfg.max_edge, max_bytes=cfg.max_jpeg_bytes, show_grid=cfg.show_grid)
-    t0 = time.perf_counter()
-    frame = screen.grab()
-    grab_ms = (time.perf_counter() - t0) * 1000
-    log(f"[Probe] endpoint={cfg.endpoint}")
-    log(f"[Probe] grab+jpeg={grab_ms:.1f}ms size={len(frame.jpeg)}B ({frame.width}x{frame.height})")
+    """Measure real handshake + image commit + TTFT latency against configured Realtime endpoint."""
+    screen = NativeScreen(max_edge=cfg.max_edge, max_bytes=cfg.max_jpeg_bytes, show_grid=cfg.show_grid)
+    try:
+        t0 = time.perf_counter()
+        frame = screen.grab()
+        grab_ms = (time.perf_counter() - t0) * 1000
+        log(f"[Probe] endpoint={cfg.endpoint} screen={screen.backend_name}")
+        log(f"[Probe] grab+jpeg={grab_ms:.1f}ms size={len(frame.jpeg)}B ({frame.width}x{frame.height})")
+    finally:
+        screen.close()
 
     t1 = time.perf_counter()
     async with open_wire(cfg, "只回复一个字：好。", voice=False) as wire:
@@ -276,7 +279,8 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
             show_grid=not args.no_grid,
             video_compact=args.compact or None,
             vad_type=args.vad or None,
-            tts_backend=args.tts or None,
+            audio_noise_reduction=args.noise_reduction or None,
+            tts_backend="off" if args.no_speak else (args.tts or None),
             llm_enabled=False if args.no_llm else None,
             transcript_enabled=True if args.transcript else None,
             ptt_enabled=True if args.ptt else None,
@@ -300,18 +304,19 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
                     return 0
                 cfg = _build_cfg()
 
-    llm_tag = cfg.llm_model if cfg.llm_enabled else "off"
+    llm_tag = cfg.llm_model if cfg.llm_config.is_configured else "off"
     tts_tag = "off" if args.no_speak else cfg.tts_backend
     log(
         f"[Start] mode={args.mode} dry_run={cfg.dry_run} grid={cfg.show_grid} "
-        f"vad={cfg.vad_type} tts={tts_tag} llm={llm_tag} ptt={cfg.ptt_enabled} transcript={cfg.transcript_enabled} "
+        f"vad={cfg.vad_type}({cfg.vad_threshold:.2f}) nr={cfg.audio_noise_reduction} tts={tts_tag} llm={llm_tag} "
+        f"ptt={cfg.ptt_enabled} transcript={cfg.transcript_enabled} "
         f"noise_gate={cfg.noise_gate_profile} takeover={cfg.mouse_takeover_enabled} privacy={cfg.privacy_shield_enabled} "
         f"idle_sleep={cfg.idle_sleep_seconds:.0f}s log={log.path}"
     )
     if args.mode == "probe":
         return await run_probe(cfg, log=log)
 
-    screen = MssScreen(
+    screen = NativeScreen(
         monitor_index=args.monitor if args.monitor is not None else 1,
         max_edge=cfg.max_edge,
         max_bytes=cfg.max_jpeg_bytes,
@@ -332,7 +337,7 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
     loop = asyncio.get_running_loop()
     hud_enabled = not args.no_hud
     hud: HudController | None = None
-    engine_ref: list[FastDiveEngine] = []
+    engine_ref: list[WindDiveEngine] = []
 
     def _on_toggle_mute() -> None:
         if engine_ref:
@@ -365,12 +370,14 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
         if key == "noise_profile":
             prof = audio_filter.set_profile(str(val or "standard"))
             save_prefs({"noise_profile": prof})
-            log(f"[Setting] 降噪防误触已切换为 {prof} (rms>={audio_filter.min_rms:.0f}, atk={audio_filter.attack_frames * 20}ms)")
+            vad_note = eng.set_runtime_option("noise_profile", prof)
+            log(f"[Setting] 降噪防误触已切换为 {prof} (rms>={audio_filter.min_rms:.0f}, atk={audio_filter.attack_frames * 20}ms, {vad_note})")
             return
         if key == "noise_gate":
             prof = audio_filter.set_profile("standard" if bool(val) else "off")
             save_prefs({"noise_profile": prof})
-            log(f"[Setting] 本地降噪门控={prof}")
+            vad_note = eng.set_runtime_option("noise_profile", prof)
+            log(f"[Setting] 本地降噪门控={prof} ({vad_note})")
             return
         if key == "privacy_keywords":
             note = eng.set_runtime_option(key, val)
@@ -379,6 +386,8 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
             return
         if key == "tts":
             mode = str(val or "local").strip().lower()
+            if mode not in ("local", "cloud", "off"):
+                mode = "local"
             old_sp = speaker_box[0]
             try:
                 old_sp.close()  # type: ignore[attr-defined]
@@ -387,13 +396,16 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
             if mode == "off":
                 new_sp = NullSpeaker()
             else:
-                new_cfg = replace(cfg, tts_backend="cloud" if mode == "cloud" else "local")
+                new_cfg = replace(cfg, tts_backend=mode)
                 new_sp = make_speaker(new_cfg, enabled=True, on_log=log, usage_tracker=usage_tracker)
             speaker_box[0] = new_sp
             eng.speaker = new_sp  # type: ignore[assignment]
+            save_prefs({"tts": mode})
             log(f"[Setting] 语音播报已切换为 {mode}")
             return
         note = eng.set_runtime_option(key, val)
+        if key in ("ptt", "privacy_shield", "mouse_takeover", "confirm_enabled"):
+            save_prefs({key: bool(val)})
         log(f"[Setting] {note}")
 
     def _on_setting(key: str, val: object) -> None:
@@ -449,7 +461,7 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
                 halo_xy=halo_xy,
             )
 
-    engine = FastDiveEngine(
+    engine = WindDiveEngine(
         cfg,
         screen,
         actuator,
@@ -493,6 +505,10 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
             speaker_box[0].close()  # type: ignore[attr-defined]
         except Exception:
             pass
+        try:
+            screen.close()
+        except Exception:
+            pass
         if hud is not None:
             hud.close()
         if usage_tracker.session_snapshot():
@@ -505,22 +521,22 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-    parser = argparse.ArgumentParser(prog="fastdive", description="极简超低延迟 Qwen3.8-Omni-Flash-Realtime 全双工语音桌面操控引擎")
+    parser = argparse.ArgumentParser(prog="winddive", description="WindDive — 跨平台语音桌面操控助手")
     parser.add_argument(
         "mode",
         nargs="?",
         default="voice",
         choices=("voice", "probe", "usage", "doctor"),
-        help="voice=全双工语音(默认), probe=延迟探针, usage=查看本地 Token 用量与费用估算, doctor=启动环境体检",
+        help="voice=语音操控(默认), probe=延迟探针, usage=查看本地 Token 用量与费用估算, doctor=启动环境体检",
     )
     parser.add_argument("--dry-run", action="store_true", help="只解析不真正操作键鼠")
     parser.add_argument("--no-grid", action="store_true", help="关闭画面 0..1000 视觉坐标刻度网格")
-    parser.add_argument("--tts", choices=("local", "cloud"), default=None, help="语音播报后端（local=系统本地零费用[默认], cloud=百炼云端语音）")
+    parser.add_argument("--tts", choices=("local", "cloud"), default=None, help="语音播报后端（local=系统本地零费用[默认], cloud=Realtime 云端语音）")
     parser.add_argument("--no-speak", action="store_true", help="关闭语音播报")
     parser.add_argument("--no-hud", action="store_true", help="关闭顶置悬浮状态胶囊与全局热键")
-    parser.add_argument("--no-llm", action="store_true", help="关闭 DeepSeek 流式写作/写代码协处理器")
+    parser.add_argument("--no-llm", action="store_true", help="关闭独立 LLM 流式写作/写代码协处理器")
     parser.add_argument("--ptt", action="store_true", help="开启按键说话（按住右 Option / 右 Alt 或 Ctrl+Shift+Space 说话）")
-    parser.add_argument("--transcript", action="store_true", help="开启旁路云端 ASR 字幕日志（默认关闭，仅调试/排错时按需开启）")
+    parser.add_argument("--transcript", action="store_true", help="开启旁路 ASR 字幕日志（需配置 WINDDIVE_ASR_MODEL，默认关闭）")
     parser.add_argument("--no-noise-gate", action="store_true", help="关闭本地 100Hz 高通滤波与噪底门控")
     parser.add_argument("--noise-profile", choices=("off", "quiet", "standard", "office"), default="", help="本地降噪防误触档位（默认 standard）")
     parser.add_argument("--no-mouse-takeover", action="store_true", help="关闭抢鼠标自动让权机制")
@@ -529,7 +545,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-doctor", action="store_true", help="跳过启动前环境体检弹窗")
     parser.add_argument("--monitor", type=int, default=None, help="锁定指定显示器编号（1=主屏, 2=副屏；默认自动跟随光标）")
     parser.add_argument("--compact", choices=("none", "normal"), default="", help="视频紧凑聚合模式")
-    parser.add_argument("--vad", choices=("server_vad", "semantic_vad"), default="server_vad", help="语音 VAD 模式")
+    parser.add_argument("--vad", choices=("semantic_vad", "server_vad"), default=None, help="语音 VAD 模式（默认 semantic_vad）")
+    parser.add_argument("--noise-reduction", choices=("near_field", "far_field", "none"), default=None, help="Realtime 服务端音频降噪模式（默认 near_field）")
     parser.add_argument("--days", type=int, default=7, help="usage 模式下展示最近天数（默认 7）")
     args = parser.parse_intermixed_args(argv)
     if args.mode == "usage":

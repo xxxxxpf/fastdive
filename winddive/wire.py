@@ -1,10 +1,10 @@
-"""Clean Bailian Qwen3.8-Omni-Flash-Realtime WebSocket wire client.
+"""Clean generic OpenAI-compatible Realtime WebSocket wire client.
 
 Protocol guarantees:
 - No HTTP redirects (never leaks Authorization header)
 - compression=None, max_size=4MB
 - 16kHz s16le mono PCM audio (20ms = 640B chunks)
-- Image commit via silence PCM + input_image_buffer.append + input_audio_buffer.commit
+- Supports both buffer-based (`input_image_buffer.append`) and item-based (`conversation.item.create` `input_image`) image delivery
 - True streaming delta iteration (text + tool calls) and response.cancel
 """
 
@@ -39,24 +39,47 @@ PCM_AUDIO_FORMAT = {
     }
 }
 
-_SILENT_LOG = logging.Logger("fastdive.wire")
+_SILENT_LOG = logging.Logger("winddive.wire")
 _SILENT_LOG.disabled = True
 
 
 class WireError(RuntimeError):
-    """Protocol, auth, quota, or connection error from Bailian Realtime."""
+    """Protocol, auth, quota, or connection error from Realtime WebSocket endpoint."""
 
 
 def dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_vad(cfg: Config) -> dict[str, Any]:
-    if cfg.vad_type == "semantic_vad":
-        return {"type": "semantic_vad"}
+def build_audio_config(cfg: Config, *, noise_reduction: str | None = None) -> dict[str, Any]:
+    """Build session.audio payload with optional server-native noise_reduction."""
+    audio_input: dict[str, Any] = {
+        "format": {
+            "type": "pcm",
+            "sample_rate": RATE,
+            "sample_format": "s16le",
+            "channels": 1,
+        }
+    }
+    nr = (cfg.audio_noise_reduction if noise_reduction is None else noise_reduction or "").strip().lower()
+    if nr in ("near_field", "far_field"):
+        audio_input["noise_reduction"] = {"type": nr}
+    return {"input": audio_input}
+
+
+def build_vad(
+    cfg: Config,
+    *,
+    vad_type: str | None = None,
+    threshold: float | None = None,
+) -> dict[str, Any]:
+    vtype = (cfg.vad_type if vad_type is None else vad_type).strip().lower()
+    if vtype not in ("server_vad", "semantic_vad"):
+        vtype = "semantic_vad"
+    thr = float(cfg.vad_threshold if threshold is None else threshold)
     return {
-        "type": "server_vad",
-        "threshold": cfg.vad_threshold,
+        "type": vtype,
+        "threshold": round(max(0.0, min(1.0, thr)), 2),
         "silence_duration_ms": cfg.vad_silence_ms,
     }
 
@@ -68,13 +91,13 @@ def build_session_config(
     tools: list[dict[str, Any]] | None = None,
     voice: bool = False,
 ) -> dict[str, Any]:
-    """Build session.update payload matching Bailian's exact schema."""
+    """Build session.update payload matching OpenAI-compatible Realtime schema."""
     payload: dict[str, Any] = {
         "modalities": ["text", "audio"] if cfg.speak_replies else ["text"],
-        "audio": PCM_AUDIO_FORMAT,
+        "audio": build_audio_config(cfg),
         "instructions": instructions,
         "tools": list(tools or ()),
-        "turn_detection": build_vad(cfg) if voice else None,
+        "turn_detection": build_vad(cfg) if (voice and not cfg.ptt_enabled) else None,
         "input_audio_transcription": (
             {"model": cfg.asr_model} if (voice and cfg.transcript_enabled and cfg.asr_model) else None
         ),
@@ -119,7 +142,7 @@ def extract_text(response: dict[str, Any]) -> str:
 
 
 class RealtimeWire:
-    """Low-latency async wrapper over a single Bailian Realtime WebSocket."""
+    """Low-latency async wrapper over a single OpenAI-compatible Realtime WebSocket."""
 
     def __init__(self, socket: Any, cfg: Config, *, voice: bool = False):
         self.socket = socket
@@ -132,6 +155,7 @@ class RealtimeWire:
         self.consumed_calls: set[str] = set()
         self._has_uncommitted_audio = False
         self._vad = build_vad(cfg)
+        self._vad_enabled = bool(voice and not cfg.ptt_enabled)
 
     @property
     def age_seconds(self) -> float:
@@ -180,7 +204,7 @@ class RealtimeWire:
                 )
             ):
                 # Non-fatal race if server VAD auto-committed, overlapped, or L0 canceled before response.created
-                return {"type": "fastdive.ignored_error", "detail": detail}
+                return {"type": "winddive.ignored_error", "detail": detail}
             if any(
                 k in low
                 for k in (
@@ -190,12 +214,12 @@ class RealtimeWire:
                 )
             ):
                 # Recoverable content moderation false-positive on a frame/utterance: never tear down the WS
-                return {"type": "fastdive.content_filtered", "detail": detail}
+                return {"type": "winddive.content_filtered", "detail": detail}
             if any(t in low for t in ("quota", "balance", "arrear", "rate limit", "insufficient")):
-                raise WireError(f"百炼额度不足或限流: {detail}")
+                raise WireError(f"API 额度不足或限流: {detail}")
             if "audio buffer" in low:
                 raise WireError(f"音视频缓冲区错误: {detail}")
-            raise WireError(f"千问实时服务错误: {detail}")
+            raise WireError(f"Realtime 服务错误: {detail}")
         return msg
 
     async def expect(self, kind: str, timeout_s: float = 10.0) -> dict[str, Any]:
@@ -211,6 +235,33 @@ class RealtimeWire:
             if event.get("type") == kind:
                 return event
         raise WireError(f"等待 {kind} 超时或事件过多。")
+
+    async def update_turn_detection(
+        self,
+        *,
+        vad_type: str | None = None,
+        threshold: float | None = None,
+        noise_reduction: str | None = None,
+        enabled: bool | None = None,
+    ) -> None:
+        """Hot-update server-side VAD threshold/type, enable/disable (for PTT), or noise_reduction."""
+        if not self.voice:
+            return
+        cur_type = str(self._vad.get("type") or self.cfg.vad_type)
+        cur_thr = float(self._vad.get("threshold", self.cfg.vad_threshold))
+        new_vad = build_vad(
+            self.cfg,
+            vad_type=vad_type if vad_type is not None else cur_type,
+            threshold=threshold if threshold is not None else cur_thr,
+        )
+        new_enabled = self._vad_enabled if enabled is None else bool(enabled)
+        session_patch: dict[str, Any] = {"turn_detection": new_vad if new_enabled else None}
+        if noise_reduction is not None:
+            session_patch["audio"] = build_audio_config(self.cfg, noise_reduction=noise_reduction)
+        async with self.writer:
+            self._vad = new_vad
+            self._vad_enabled = new_enabled
+            await self.send("session.update", session=session_patch)
 
     async def send_text(self, text: str) -> None:
         async with self.writer:
@@ -244,38 +295,65 @@ class RealtimeWire:
             self.audio_packets += 1
 
     async def append_image(self, jpeg: bytes) -> None:
-        """Atomically prepend 20ms silence before every image frame.
-
-        Prevents the server-VAD auto-commit race where the server clears its audio buffer
-        while the client still believes audio is uncommitted.
-        """
+        """Append a screen frame using configured Realtime image mode ("buffer" or "item")."""
+        b64 = base64.b64encode(jpeg).decode("ascii")
         async with self.writer:
-            await self.send("input_audio_buffer.append", audio=SILENCE_20MS_B64)
-            self._has_uncommitted_audio = True
-            self.audio_packets += 1
-            await self.send(
-                "input_image_buffer.append",
-                image=base64.b64encode(jpeg).decode("ascii"),
-            )
+            if self.cfg.realtime_image_mode == "item":
+                await self.send(
+                    "conversation.item.create",
+                    item={
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"}],
+                    },
+                )
+            else:
+                await self.send("input_audio_buffer.append", audio=SILENCE_20MS_B64)
+                self._has_uncommitted_audio = True
+                self.audio_packets += 1
+                await self.send("input_image_buffer.append", image=b64)
             self.images_sent += 1
 
     async def commit_image(self, jpeg: bytes | None) -> None:
-        """Bailian requires images to be committed together with an audio buffer."""
+        """Commit an image frame according to configured Realtime image mode."""
         if not jpeg:
             return
+        b64 = base64.b64encode(jpeg).decode("ascii")
         async with self.writer:
-            if self.voice:
+            if self.cfg.realtime_image_mode == "item":
+                await self.send(
+                    "conversation.item.create",
+                    item={
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"}],
+                    },
+                )
+                self.images_sent += 1
+                return
+            if self._vad_enabled:
                 await self.send("session.update", session={"turn_detection": None})
             await self.send("input_audio_buffer.append", audio=SILENCE_200MS_B64)
-            await self.send(
-                "input_image_buffer.append",
-                image=base64.b64encode(jpeg).decode("ascii"),
-            )
+            await self.send("input_image_buffer.append", image=b64)
             self.images_sent += 1
             await self.send("input_audio_buffer.commit")
             self._has_uncommitted_audio = False
-            if self.voice:
+            if self._vad_enabled:
                 await self.send("session.update", session={"turn_detection": self._vad})
+
+    async def commit_audio_and_request(self) -> bool:
+        """Instantly commit buffered PTT speech and trigger response (~500ms faster than trailing silence)."""
+        async with self.writer:
+            if not self._has_uncommitted_audio:
+                return False
+            if self._vad_enabled:
+                await self.send("session.update", session={"turn_detection": None})
+            await self.send("input_audio_buffer.commit")
+            self._has_uncommitted_audio = False
+            await self.send("response.create")
+            if self._vad_enabled:
+                await self.send("session.update", session={"turn_detection": self._vad})
+            return True
 
     async def commit_and_request(self, jpeg: bytes | None, text: str) -> None:
         """Atomically commit image + send receipt text + request response under one writer lock.
@@ -283,7 +361,20 @@ class RealtimeWire:
         Prevents mic PCM chunks or ambient frames from interleaving mid-turn in voice mode.
         """
         async with self.writer:
-            if self.voice:
+            if self.cfg.realtime_image_mode == "item":
+                content: list[dict[str, Any]] = []
+                if jpeg:
+                    b64 = base64.b64encode(jpeg).decode("ascii")
+                    content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
+                    self.images_sent += 1
+                content.append({"type": "input_text", "text": text})
+                await self.send(
+                    "conversation.item.create",
+                    item={"type": "message", "role": "user", "content": content},
+                )
+                await self.send("response.create")
+                return
+            if self._vad_enabled:
                 await self.send("session.update", session={"turn_detection": None})
             if jpeg:
                 await self.send("input_audio_buffer.append", audio=SILENCE_200MS_B64)
@@ -303,7 +394,7 @@ class RealtimeWire:
                 },
             )
             await self.send("response.create")
-            if self.voice:
+            if self._vad_enabled:
                 await self.send("session.update", session={"turn_detection": self._vad})
 
     async def request_response(self) -> None:
@@ -357,7 +448,7 @@ class RealtimeWire:
                         yield StreamEvent(kind="done", response=resp, elapsed_ms=elapsed_ms)
                         return
                     if status != "completed":
-                        raise WireError(f"千问响应未完整结束: status={status}")
+                        raise WireError(f"Realtime 响应未完整结束: status={status}")
                     # Fallback: if server sent no streaming deltas, emit full text once.
                     if not seen_text_delta:
                         full_text = extract_text(resp)
@@ -385,7 +476,7 @@ async def open_wire(
     tools: list[dict[str, Any]] | None = None,
     voice: bool = False,
 ) -> AsyncIterator[RealtimeWire]:
-    """Open a verified Bailian Realtime WebSocket (no redirects, no compression)."""
+    """Open a verified OpenAI-compatible Realtime WebSocket (no redirects, no compression)."""
     cfg.validate()
     from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidStatus, WebSocketException
@@ -398,7 +489,7 @@ async def open_wire(
     try:
         async with _NoRedirectConnect(
             cfg.endpoint,
-            additional_headers={"Authorization": f"Bearer {cfg.api_key}"},
+            additional_headers=cfg.realtime_ws_headers,
             logger=_SILENT_LOG,
             open_timeout=9,
             close_timeout=0.5,
@@ -411,6 +502,6 @@ async def open_wire(
             await wire.expect("session.updated")
             yield wire
     except InvalidStatus as exc:
-        raise WireError(f"百炼握手失败 HTTP {exc.response.status_code}，请核对空间/密钥/权限。") from None
+        raise WireError(f"Realtime 握手失败 HTTP {exc.response.status_code}，请核对地址/密钥/权限。") from None
     except (WebSocketException, OSError, TimeoutError) as exc:
-        raise WireError(f"千问实时连接异常: {exc}") from None
+        raise WireError(f"Realtime 连接异常: {exc}") from None

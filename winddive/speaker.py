@@ -1,10 +1,10 @@
-"""Cross-platform TTS speakers: zero-dep OS-native LocalSpeaker (default) and optional Bailian CloudSpeaker.
+"""Cross-platform TTS speakers: zero-dep OS-native LocalSpeaker (default) and optional Realtime CloudSpeaker.
 
 - LocalSpeaker (default): zero API cost, zero extra dependencies, ~30-60ms latency, <1ms barge-in.
   * macOS: native `say` with automatic Chinese voice detection (e.g. Tingting).
   * Windows: single persistent PowerShell `.NET System.Speech.Synthesis.SpeechSynthesizer` worker
     with Base64 UTF-8 framing (zero cold-start per utterance, instant SpeakAsyncCancelAll barge-in).
-- CloudSpeaker (optional via --tts cloud / FASTDIVE_TTS=cloud): dedicated Bailian Qwen3.8-Omni
+- CloudSpeaker (optional via --tts cloud / WINDDIVE_TTS=cloud): dedicated OpenAI-compatible Realtime
   text->24kHz PCM streaming WebSocket for natural neural voice output.
 """
 
@@ -30,7 +30,7 @@ _SPEAKER_INSTRUCTIONS = (
     "你是极速桌面助手的语音播报声道。用自然清晰、略偏快的语速，"
     "把用户发来的文字原样朗读出来，绝不拖音、不寒暄、不加词、不解释。"
 )
-_SILENT_LOG = logging.Logger("fastdive.speaker")
+_SILENT_LOG = logging.Logger("winddive.speaker")
 _SILENT_LOG.disabled = True
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
@@ -222,7 +222,7 @@ class _Interrupted(Exception):
 
 
 class CloudSpeaker:
-    """Persistent Bailian Qwen3.8-Omni-Flash-Realtime cloud voice channel with <1ms barge-in."""
+    """Persistent OpenAI-compatible Realtime cloud voice channel with <1ms barge-in."""
 
     def __init__(
         self,
@@ -254,7 +254,7 @@ class CloudSpeaker:
         self._thread: threading.Thread | None = None
 
         if self.enabled:
-            self._thread = threading.Thread(target=self._run_thread, name="fastdive-cloud-tts", daemon=True)
+            self._thread = threading.Thread(target=self._run_thread, name="winddive-cloud-tts", daemon=True)
             self._thread.start()
             self._ready.wait(timeout=2.0)
 
@@ -406,7 +406,7 @@ class CloudSpeaker:
 
         ws = await _NoRedirectConnect(
             self.cfg.endpoint,
-            additional_headers={"Authorization": f"Bearer {self.cfg.api_key}"},
+            additional_headers=self.cfg.realtime_ws_headers,
             logger=_SILENT_LOG,
             open_timeout=9,
             close_timeout=0.5,
@@ -557,7 +557,7 @@ class CloudSpeaker:
                 if self._usage is not None:
                     resp_usage = (msg.get("response") or {}).get("usage")
                     if isinstance(resp_usage, dict):
-                        self._usage.record("tts", self.cfg.model, resp_usage)
+                        self._usage.record("tts", self.cfg.effective_model_name, resp_usage)
                 return
             elif kind == "error":
                 raise RuntimeError(str(msg.get("error")))
@@ -568,7 +568,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $s.Rate = 2
-$reqVoice = $env:FASTDIVE_LOCAL_VOICE
+$reqVoice = $env:WINDDIVE_LOCAL_VOICE
 if ($reqVoice) {
     try { $s.SelectVoice($reqVoice) } catch {}
 } else {
@@ -660,7 +660,7 @@ class LocalSpeaker:
         if self.enabled:
             if sys.platform == "darwin":
                 self._mac_voice = _detect_mac_voice(cfg.tts_voice)
-                self._thread = threading.Thread(target=self._run_mac_worker, name="fastdive-local-tts", daemon=True)
+                self._thread = threading.Thread(target=self._run_mac_worker, name="winddive-local-tts", daemon=True)
                 self._thread.start()
             elif sys.platform == "win32":
                 self._ensure_win_proc()
@@ -701,7 +701,7 @@ class LocalSpeaker:
 
                 env = dict(os.environ)
                 if self.cfg.tts_voice:
-                    env["FASTDIVE_LOCAL_VOICE"] = self.cfg.tts_voice
+                    env["WINDDIVE_LOCAL_VOICE"] = self.cfg.tts_voice
                 encoded = base64.b64encode(_WIN_TTS_SCRIPT.encode("utf-16-le")).decode("ascii")
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._win_proc = subprocess.Popen(
@@ -894,9 +894,10 @@ def make_speaker(
     on_log=lambda _m: None,
     usage_tracker: UsageTracker | None = None,
 ) -> Speaker:
-    """Create the configured TTS speaker (defaults to OS-native LocalSpeaker; optional CloudSpeaker)."""
-    if not enabled:
+    """Create the configured TTS speaker (defaults to OS-native LocalSpeaker; optional CloudSpeaker or off)."""
+    backend = (cfg.tts_backend or "local").strip().lower()
+    if not enabled or backend == "off":
         return NullSpeaker()
-    if (cfg.tts_backend or "local").strip().lower() == "cloud":
+    if backend == "cloud":
         return CloudSpeaker(cfg, enabled=True, on_log=on_log, usage_tracker=usage_tracker)
     return LocalSpeaker(cfg, enabled=True, on_log=on_log)

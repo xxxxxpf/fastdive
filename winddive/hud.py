@@ -128,10 +128,10 @@ class GlobalHotkeys:
         target = self._run_win if sys.platform == "win32" else self._run_mac if sys.platform == "darwin" else None
         if target is None:
             return
-        self._thread = threading.Thread(target=target, name="fastdive-hotkeys", daemon=True)
+        self._thread = threading.Thread(target=target, name="winddive-hotkeys", daemon=True)
         self._thread.start()
         if sys.platform == "win32" and self._on_ptt_change is not None:
-            self._ptt_thread = threading.Thread(target=self._run_win_ptt, name="fastdive-ptt", daemon=True)
+            self._ptt_thread = threading.Thread(target=self._run_win_ptt, name="winddive-ptt", daemon=True)
             self._ptt_thread.start()
 
     def stop(self) -> None:
@@ -197,19 +197,25 @@ class GlobalHotkeys:
             asvc = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
             asvc.CGEventSourceKeyState.argtypes = [ctypes.c_int32, ctypes.c_uint16]
             asvc.CGEventSourceKeyState.restype = ctypes.c_bool
+            asvc.CGEventSourceFlagsState.argtypes = [ctypes.c_int32]
+            asvc.CGEventSourceFlagsState.restype = ctypes.c_uint64
         except Exception:
             return
 
         def down(kc: int) -> bool:
-            return bool(asvc.CGEventSourceKeyState(0, kc))
+            # Query HIDSystemState (1) first for reliable physical key/modifier detection on macOS,
+            # with CombinedSessionState (0) OR'd in for synthetic/remapped events.
+            return bool(asvc.CGEventSourceKeyState(1, kc) or asvc.CGEventSourceKeyState(0, kc))
 
         prev_m = False
         prev_x = False
         prev_y = False
         prev_ptt = False
         while not self._stop_ev.is_set():
-            ctrl = down(59) or down(62)
-            shift = down(56) or down(60)
+            flags = int(asvc.CGEventSourceFlagsState(1)) | int(asvc.CGEventSourceFlagsState(0))
+            ctrl = down(59) or down(62) or bool(flags & 0x40000)
+            shift = down(56) or down(60) or bool(flags & 0x20000)
+            right_opt = down(61) or bool(flags & 0x00000040)  # kVK_RightOption / NX_DEVICERALTKEYMASK
             cur_m = ctrl and shift and down(46)  # M
             cur_x = ctrl and shift and down(7)   # X
             cur_y = ctrl and shift and down(16)  # Y
@@ -220,8 +226,8 @@ class GlobalHotkeys:
             if cur_y and not prev_y:
                 self._on_confirm_approve()
             if self._on_ptt_change is not None:
-                # Hold Right Option (keycode 61) or Ctrl+Shift+Space (keycode 49) for Push-to-Talk
-                cur_ptt = down(61) or (ctrl and shift and down(49))
+                # Hold Right Option (keycode 61 / NX_DEVICERALTKEYMASK) or Ctrl+Shift+Space (keycode 49)
+                cur_ptt = right_opt or (ctrl and shift and down(49))
                 if cur_ptt != prev_ptt:
                     self._on_ptt_change(cur_ptt)
                     prev_ptt = cur_ptt
@@ -272,14 +278,14 @@ class HudController:
             return
         try:
             self._proc = subprocess.Popen(
-                [sys.executable, "-m", "fastdive.hud"],
+                [sys.executable, "-m", "winddive.hud"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
             )
-            self._reader = threading.Thread(target=self._read_events, name="fastdive-hud-io", daemon=True)
+            self._reader = threading.Thread(target=self._read_events, name="winddive-hud-io", daemon=True)
             self._reader.start()
         except Exception:
             self._proc = None
@@ -464,7 +470,7 @@ def _apply_os_window_flags(widget, *, level: int = 1000, click_through: bool = F
             hwnd = int(widget.winId())
             if not hwnd:
                 return
-            # WDA_EXCLUDEFROMCAPTURE = 0x11: invisible to mss/screen capture!
+            # WDA_EXCLUDEFROMCAPTURE = 0x11: invisible to DXGI/screen capture!
             ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
             # WS_EX_NOACTIVATE (0x08000000) | WS_EX_TOOLWINDOW (0x00000080) | WS_EX_TOPMOST (0x00000008)
             style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
@@ -506,7 +512,7 @@ def _apply_os_window_flags(widget, *, level: int = 1000, click_through: bool = F
             msg_set_b(win, objc.sel_registerName(b"setCanHide:"), False)
             if click_through:
                 msg_set_b(win, objc.sel_registerName(b"setIgnoresMouseEvents:"), True)
-            # NSWindowSharingNone = 0: invisible to mss/CGWindowListCreateImage so AI never clicks its own HUD!
+            # NSWindowSharingNone = 0: invisible to ScreenCaptureKit so AI never clicks its own HUD!
             msg_set_u(win, objc.sel_registerName(b"setSharingType:"), 0)
             # CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
             behavior = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8)
@@ -659,7 +665,7 @@ def _run_hud_process() -> int:
             self.setFixedSize(self._size, self._size)
 
         def show_at(self, tx: int, ty: int) -> None:
-            # On Windows mss uses physical pixels while Qt uses logical coords; scale by devicePixelRatio
+            # On Windows DXGI uses physical pixels while Qt uses logical coords; scale by devicePixelRatio
             dpr = 1.0
             if sys.platform == "win32":
                 scr = app.primaryScreen()
@@ -900,7 +906,7 @@ def _run_hud_process() -> int:
             # Header
             hdr = QHBoxLayout()
             hdr.setSpacing(6)
-            title = QLabel("FastDive 控制台")
+            title = QLabel("WindDive 控制台")
             title.setStyleSheet("font-size: 12px; font-weight: bold; color: #F8FAFC;")
             self._cost_lbl = QLabel("今日 ≈ ¥0.00")
             self._cost_lbl.setObjectName("CostBadge")
@@ -1122,7 +1128,7 @@ def _run_hud_process() -> int:
         def _on_doctor_click(self) -> None:
             try:
                 subprocess.Popen(
-                    [sys.executable, "-m", "fastdive.doctor"],
+                    [sys.executable, "-m", "winddive.doctor"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1545,19 +1551,19 @@ def _run_hud_process() -> int:
                 if is_confirm:
                     return "确认执行 (Ctrl+Shift+Y)", "#6EE7B7"
                 if st == "sleeping":
-                    return "点击唤醒 FastDive", "#6EE7B7"
+                    return "点击唤醒 WindDive", "#6EE7B7"
                 return ("点击恢复麦克风" if self._muted else "点击静音麦克风"), "#CBD5E1"
             if hov == "stop":
                 if is_confirm:
                     return "取消该操作", "#FCA5A5"
                 if st == "sleeping":
-                    return "点击唤醒 FastDive", "#6EE7B7"
+                    return "点击唤醒 WindDive", "#6EE7B7"
                 return ("点击继续 AI 接管" if self._paused else "急停并由人工接手"), "#CBD5E1"
             if hov == "quit":
-                return "退出 FastDive", "#FCA5A5"
+                return "退出 WindDive", "#FCA5A5"
             label = _THEME.get(st, _THEME["listening"])["label"]
             detail = self._detail
-            sub = detail if (detail and detail != label) else "FastDive"
+            sub = detail if (detail and detail != label) else "WindDive"
             if is_confirm and self._confirm_deadline > 0:
                 rem = max(0, int(math.ceil(self._confirm_deadline - time.monotonic())))
                 sub = f"{sub} ({rem}s)"

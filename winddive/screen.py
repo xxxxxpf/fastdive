@@ -9,14 +9,14 @@ Replaces blind time.sleep(1.5) and static-frame spam:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import ctypes
-import io
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 THUMB_SIZE = (96, 60)
 
@@ -148,8 +148,518 @@ class ScreenSource(Protocol):
     ) -> CapturedFrame: ...
 
 
-class MssScreen:
-    """Cross-platform primary-monitor capture via mss + OpenCV (fast path) or Pillow."""
+class _CaptureBackend(Protocol):
+    name: str
+    def list_monitors(self) -> list[dict[str, Any]]: ...
+    def grab_bgr(self, monitor_index: int) -> tuple[Any, dict[str, Any], int]: ...
+    def close(self) -> None: ...
+
+
+_MAC_SCK_HANDLER_CLS: Any = None
+
+
+def _get_mac_sck_handler_cls() -> Any:
+    """Create and cache the PyObjC SCStreamOutput + SCStreamDelegate handler class once per process."""
+    global _MAC_SCK_HANDLER_CLS
+    if _MAC_SCK_HANDLER_CLS is not None:
+        return _MAC_SCK_HANDLER_CLS
+
+    import CoreMedia
+    import cv2
+    import numpy as np
+    import objc
+    import Quartz
+    from Foundation import NSObject
+    from ScreenCaptureKit import SCStreamOutputTypeScreen
+
+    SCStreamOutput = objc.protocolNamed("SCStreamOutput")
+    SCStreamDelegate = objc.protocolNamed("SCStreamDelegate")
+
+    class _WindDiveSCKHandler(NSObject, protocols=[SCStreamOutput, SCStreamDelegate]):
+        def init(self):
+            self = objc.super(_WindDiveSCKHandler, self).init()
+            if self is None:
+                return None
+            self.lock = threading.Lock()
+            self.latest_bgr = None
+            self.seq = 0
+            self.stopped = False
+            self.last_error = None
+            self.first_ev = threading.Event()
+            return self
+
+        def stream_didOutputSampleBuffer_ofType_(self, _stream, sample_buf, sample_type):
+            if sample_type != SCStreamOutputTypeScreen:
+                return
+            with objc.autorelease_pool():
+                if not CoreMedia.CMSampleBufferDataIsReady(sample_buf):
+                    return
+                pb = CoreMedia.CMSampleBufferGetImageBuffer(sample_buf)
+                if pb is None:
+                    return
+                Quartz.CVPixelBufferLockBaseAddress(pb, Quartz.kCVPixelBufferLock_ReadOnly)
+                try:
+                    addr = Quartz.CVPixelBufferGetBaseAddress(pb)
+                    w = int(Quartz.CVPixelBufferGetWidth(pb))
+                    h = int(Quartz.CVPixelBufferGetHeight(pb))
+                    bpr = int(Quartz.CVPixelBufferGetBytesPerRow(pb))
+                    if not addr or w <= 0 or h <= 0 or bpr < w * 4:
+                        return
+                    if hasattr(addr, "as_buffer"):
+                        buf = addr.as_buffer(h * bpr)
+                    else:
+                        buf = (ctypes.c_char * (h * bpr)).from_address(int(addr))
+                    bgra = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpr // 4, 4))[:, :w, :]
+                    bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+                finally:
+                    Quartz.CVPixelBufferUnlockBaseAddress(pb, Quartz.kCVPixelBufferLock_ReadOnly)
+
+                with self.lock:
+                    self.latest_bgr = bgr
+                    self.seq += 1
+                self.first_ev.set()
+
+        def stream_didStopWithError_(self, _stream, error):
+            with self.lock:
+                self.stopped = True
+                self.last_error = str(error) if error is not None else "stream stopped"
+
+    _MAC_SCK_HANDLER_CLS = _WindDiveSCKHandler
+    return _MAC_SCK_HANDLER_CLS
+
+
+class _MacSCKBackend:
+    """macOS native GPU capture via ScreenCaptureKit (SCStream, 0 CPU when static, <0.01ms read)."""
+
+    name = "ScreenCaptureKit"
+
+    def __init__(self, target_fps: int = 60):
+        self._target_fps = max(10, min(60, int(target_fps)))
+        self._lock = threading.Lock()
+        self._displays: list[tuple[dict[str, Any], Any]] = []
+        self._displays_ts: float = 0.0
+        self._active_display_id: int | None = None
+        self._stream: Any = None
+        self._handler: Any = None
+        self._filter: Any = None
+        self._config: Any = None
+        self._closed = False
+
+    def _refresh_displays(self, *, force: bool = False) -> list[tuple[dict[str, Any], Any]]:
+        now = time.monotonic()
+        if not force and self._displays and (now - self._displays_ts) < 2.0:
+            return self._displays
+
+        import objc
+        from ScreenCaptureKit import SCShareableContent
+
+        with objc.autorelease_pool():
+            ev = threading.Event()
+            box: dict[str, Any] = {}
+
+            def _on_content(content, error):
+                box["content"] = content
+                box["error"] = error
+                ev.set()
+
+            SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                False, True, _on_content
+            )
+            if not ev.wait(5.0):
+                raise RuntimeError("ScreenCaptureKit 获取显示器列表超时，请检查屏幕录制权限。")
+            if box.get("error") is not None:
+                raise RuntimeError(f"ScreenCaptureKit 初始化失败: {box['error']}")
+            content = box.get("content")
+            raw_displays = list(content.displays()) if content is not None else []
+            if not raw_displays:
+                raise RuntimeError("ScreenCaptureKit 未检测到可用显示器。")
+
+            parsed: list[tuple[dict[str, Any], Any]] = []
+            for d in raw_displays:
+                fr = d.frame()
+                left = int(round(float(fr.origin.x)))
+                top = int(round(float(fr.origin.y)))
+                w = int(round(float(fr.size.width))) or int(d.width())
+                h = int(round(float(fr.size.height))) or int(d.height())
+                did = int(d.displayID())
+                parsed.append(
+                    (
+                        {
+                            "left": left,
+                            "top": top,
+                            "width": w,
+                            "height": h,
+                            "display_id": did,
+                            "is_primary": (left == 0 and top == 0),
+                        },
+                        d,
+                    )
+                )
+
+            parsed.sort(key=lambda item: (0 if item[0]["is_primary"] else 1, item[0]["left"], item[0]["top"], item[0]["display_id"]))
+            for idx, (meta, _disp) in enumerate(parsed, start=1):
+                meta["index"] = idx
+            self._displays = parsed
+            self._displays_ts = now
+            return self._displays
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = self._refresh_displays()
+            return [
+                {
+                    "index": int(m["index"]),
+                    "left": int(m["left"]),
+                    "top": int(m["top"]),
+                    "width": int(m["width"]),
+                    "height": int(m["height"]),
+                }
+                for m, _ in items
+            ]
+
+    def _stop_stream_locked(self) -> None:
+        stream = self._stream
+        self._stream = None
+        self._handler = None
+        self._filter = None
+        self._config = None
+        self._active_display_id = None
+        if stream is None:
+            return
+        try:
+            import objc
+
+            with objc.autorelease_pool():
+                ev = threading.Event()
+
+                def _on_stop(_err):
+                    ev.set()
+
+                stream.stopCaptureWithCompletionHandler_(_on_stop)
+                ev.wait(2.0)
+        except Exception:
+            pass
+
+    def _ensure_stream_locked(self, meta: dict[str, Any], disp: Any) -> Any:
+        did = int(meta["display_id"])
+        if (
+            self._stream is not None
+            and self._handler is not None
+            and self._active_display_id == did
+            and not self._handler.stopped
+        ):
+            return self._handler
+
+        self._stop_stream_locked()
+
+        import CoreMedia
+        import objc
+        import Quartz
+        from ScreenCaptureKit import (
+            SCContentFilter,
+            SCStream,
+            SCStreamConfiguration,
+            SCStreamOutputTypeScreen,
+        )
+
+        with objc.autorelease_pool():
+            handler_cls = _get_mac_sck_handler_cls()
+            handler = handler_cls.alloc().init()
+            flt = SCContentFilter.alloc().initWithDisplay_excludingWindows_(disp, [])
+            cfg = SCStreamConfiguration.alloc().init()
+            cfg.setWidth_(max(1, int(meta["width"])))
+            cfg.setHeight_(max(1, int(meta["height"])))
+            cfg.setMinimumFrameInterval_(CoreMedia.CMTimeMake(1, self._target_fps))
+            cfg.setPixelFormat_(Quartz.kCVPixelFormatType_32BGRA)
+            cfg.setQueueDepth_(3)
+            cfg.setShowsCursor_(False)
+
+            stream = SCStream.alloc().initWithFilter_configuration_delegate_(flt, cfg, handler)
+            ok, err = stream.addStreamOutput_type_sampleHandlerQueue_error_(
+                handler, SCStreamOutputTypeScreen, None, None
+            )
+            if not ok:
+                raise RuntimeError(f"ScreenCaptureKit 注册输出失败: {err}")
+
+            start_ev = threading.Event()
+            start_err: list[Any] = []
+
+            def _on_start(error):
+                if error is not None:
+                    start_err.append(error)
+                start_ev.set()
+
+            stream.startCaptureWithCompletionHandler_(_on_start)
+            if not start_ev.wait(5.0):
+                raise RuntimeError("ScreenCaptureKit 启动采流超时，请确认已开启屏幕录制权限。")
+            if start_err:
+                raise RuntimeError(f"ScreenCaptureKit 启动采流失败: {start_err[0]}")
+
+            self._stream = stream
+            self._handler = handler
+            self._filter = flt
+            self._config = cfg
+            self._active_display_id = did
+            return handler
+
+    def grab_bgr(self, monitor_index: int) -> tuple[Any, dict[str, Any], int]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("ScreenCaptureKit 采集后端已关闭。")
+            items = self._refresh_displays()
+            idx = monitor_index if 1 <= monitor_index <= len(items) else 1
+            meta, disp = items[idx - 1]
+            handler = self._ensure_stream_locked(meta, disp)
+
+        if not handler.first_ev.wait(3.0):
+            # Retry once with a fresh display query (e.g. display woke from sleep)
+            with self._lock:
+                self._stop_stream_locked()
+                items = self._refresh_displays(force=True)
+                idx = monitor_index if 1 <= monitor_index <= len(items) else 1
+                meta, disp = items[idx - 1]
+                handler = self._ensure_stream_locked(meta, disp)
+            if not handler.first_ev.wait(3.0):
+                raise RuntimeError("ScreenCaptureKit 未收到屏幕帧，请检查屏幕录制权限。")
+
+        with handler.lock:
+            bgr = handler.latest_bgr
+            seq = int(handler.seq)
+        if bgr is None:
+            raise RuntimeError("ScreenCaptureKit 缓冲为空。")
+        return bgr, dict(meta), seq
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._stop_stream_locked()
+
+
+class _WinDXGIBackend:
+    """Windows native GPU capture via DXGI Desktop Duplication (dxcam, 1-4ms changed / <0.5ms static)."""
+
+    name = "DXGI/dxcam"
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._dpi_ready = False
+        self._monitors: list[dict[str, Any]] = []
+        self._monitors_ts: float = 0.0
+        self._cameras: dict[int, Any] = {}
+        self._latest: dict[int, tuple[Any, int]] = {}
+        self._closed = False
+
+    def _ensure_dpi_aware(self) -> None:
+        if self._dpi_ready:
+            return
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+        self._dpi_ready = True
+
+    def _refresh_monitors(self, *, force: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if not force and self._monitors and (now - self._monitors_ts) < 2.0:
+            return self._monitors
+
+        self._ensure_dpi_aware()
+        from ctypes import wintypes
+
+        class _MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        user32 = ctypes.windll.user32
+        found: list[dict[str, Any]] = []
+        MONITORENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        def _cb(hmon, _hdc, _lprect, _lparam):
+            info = _MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                rc = info.rcMonitor
+                found.append(
+                    {
+                        "left": int(rc.left),
+                        "top": int(rc.top),
+                        "width": int(rc.right - rc.left),
+                        "height": int(rc.bottom - rc.top),
+                        "is_primary": bool(info.dwFlags & 1),
+                        "device_name": str(info.szDevice),
+                    }
+                )
+            return True
+
+        user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+        if not found:
+            w = int(user32.GetSystemMetrics(0)) or 1920
+            h = int(user32.GetSystemMetrics(1)) or 1080
+            found.append(
+                {"left": 0, "top": 0, "width": w, "height": h, "is_primary": True, "device_name": r"\\.\DISPLAY1"}
+            )
+
+        found.sort(key=lambda m: (0 if m["is_primary"] else 1, m["left"], m["top"], m["device_name"]))
+        for idx, m in enumerate(found, start=1):
+            m["index"] = idx
+        self._monitors = found
+        self._monitors_ts = now
+        return self._monitors
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = self._refresh_monitors()
+            return [
+                {
+                    "index": int(m["index"]),
+                    "left": int(m["left"]),
+                    "top": int(m["top"]),
+                    "width": int(m["width"]),
+                    "height": int(m["height"]),
+                }
+                for m in items
+            ]
+
+    @staticmethod
+    def _resolve_dxcam_pair(dxcam_mod: Any, mon: dict[str, Any]) -> tuple[int, int]:
+        """Match Win32 monitor geometry/device name to dxcam (device_idx, output_idx)."""
+        dev_name = str(mon.get("device_name") or "").lower()
+        target_box = (
+            int(mon["left"]),
+            int(mon["top"]),
+            int(mon["left"]) + int(mon["width"]),
+            int(mon["top"]) + int(mon["height"]),
+        )
+        factory = getattr(dxcam_mod, "_factory", None)
+        outputs_by_dev = getattr(factory, "outputs", None)
+        if isinstance(outputs_by_dev, (list, tuple)):
+            # Pass 1: exact device name match (e.g. \\.\DISPLAY1)
+            for d_idx, outputs in enumerate(outputs_by_dev):
+                for o_idx, out in enumerate(outputs):
+                    name = str(getattr(out, "devicename", "") or "").lower()
+                    if dev_name and name == dev_name:
+                        return d_idx, o_idx
+            # Pass 2: exact desktop rectangle match
+            for d_idx, outputs in enumerate(outputs_by_dev):
+                for o_idx, out in enumerate(outputs):
+                    desc = getattr(out, "desc", None)
+                    coords = getattr(desc, "DesktopCoordinates", None)
+                    if coords is not None:
+                        box = (int(coords.left), int(coords.top), int(coords.right), int(coords.bottom))
+                        if box == target_box:
+                            return d_idx, o_idx
+        return 0, max(0, int(mon.get("index", 1)) - 1)
+
+    def _create_camera_locked(self, mon: dict[str, Any]) -> Any:
+        import dxcam
+
+        idx = int(mon["index"])
+        old = self._cameras.pop(idx, None)
+        if old is not None:
+            try:
+                old.release()
+            except Exception:
+                pass
+        dev_idx, out_idx = self._resolve_dxcam_pair(dxcam, mon)
+        cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color="BGR")
+        if cam is None:
+            raise RuntimeError(f"DXGI (dxcam) 无法创建显示器 {idx} 的采集实例。")
+        self._cameras[idx] = cam
+        return cam
+
+    def grab_bgr(self, monitor_index: int) -> tuple[Any, dict[str, Any], int]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DXGI 采集后端已关闭。")
+            mons = self._refresh_monitors()
+            idx = monitor_index if 1 <= monitor_index <= len(mons) else 1
+            mon = mons[idx - 1]
+            cam = self._cameras.get(idx)
+            if cam is None:
+                cam = self._create_camera_locked(mon)
+
+            frame = None
+            for attempt in range(2):
+                try:
+                    frame = cam.grab()
+                    break
+                except Exception:
+                    if attempt == 1:
+                        raise
+                    # Self-heal after UAC / lock screen / display mode change (DXGI_ERROR_ACCESS_LOST)
+                    cam = self._create_camera_locked(mon)
+
+            if frame is not None:
+                prev_seq = self._latest[idx][1] if idx in self._latest else 0
+                seq = prev_seq + 1
+                self._latest[idx] = (frame, seq)
+                return frame, dict(mon), seq
+
+            if idx in self._latest:
+                cached_bgr, cached_seq = self._latest[idx]
+                return cached_bgr, dict(mon), cached_seq
+
+            # Very first grab on a 100% frozen static desktop: retry briefly then force one frame
+            for _ in range(8):
+                time.sleep(0.005)
+                frame = cam.grab()
+                if frame is not None:
+                    self._latest[idx] = (frame, 1)
+                    return frame, dict(mon), 1
+
+            try:
+                cam.start(target_fps=60, video_mode=True)
+                frame = cam.get_latest_frame()
+            finally:
+                try:
+                    cam.stop()
+                except Exception:
+                    pass
+            if frame is None:
+                raise RuntimeError("DXGI (dxcam) 未能获取首帧画面。")
+            self._latest[idx] = (frame, 1)
+            return frame, dict(mon), 1
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for cam in list(self._cameras.values()):
+                try:
+                    cam.stop()
+                except Exception:
+                    pass
+                try:
+                    cam.release()
+                except Exception:
+                    pass
+            self._cameras.clear()
+            self._latest.clear()
+
+
+def _make_native_backend() -> _CaptureBackend:
+    if sys.platform == "darwin":
+        return _MacSCKBackend()
+    if sys.platform == "win32":
+        return _WinDXGIBackend()
+    raise RuntimeError(f"当前平台 {sys.platform} 暂不支持原生 GPU 截屏后端（仅支持 macOS ScreenCaptureKit 与 Windows DXGI）。")
+
+
+class NativeScreen:
+    """Cross-platform native GPU screen capture (macOS ScreenCaptureKit / Windows DXGI dxcam)."""
 
     def __init__(
         self,
@@ -157,37 +667,48 @@ class MssScreen:
         max_edge: int = 1024,
         max_bytes: int = 100_000,
         show_grid: bool = True,
+        backend: _CaptureBackend | None = None,
     ):
         self.monitor_index = monitor_index
         self.max_edge = max_edge
         self.max_bytes = max_bytes
         self.show_grid = show_grid
-        self._tls = threading.local()
+        self._backend: _CaptureBackend = backend if backend is not None else _make_native_backend()
+        self._thumb_lock = threading.Lock()
+        self._thumb_cache: bytes | None = None
+        self._thumb_seq: int = -1
+        self._thumb_mon: int = -1
+        atexit.register(self.close)
 
-    def _active_monitor(self, sct) -> dict:
-        mons = sct.monitors
-        if len(mons) <= 1:
-            return mons[0]
-        if not (1 <= self.monitor_index < len(mons)):
+    @property
+    def backend_name(self) -> str:
+        return getattr(self._backend, "name", type(self._backend).__name__)
+
+    def close(self) -> None:
+        try:
+            self._backend.close()
+        except Exception:
+            pass
+
+    def _active_monitor(self) -> dict[str, Any]:
+        mons = self.list_monitors()
+        if not mons:
+            return {"index": 1, "left": 0, "top": 0, "width": 1920, "height": 1080}
+        if not (1 <= self.monitor_index <= len(mons)):
             self.monitor_index = 1
-        return mons[self.monitor_index]
+        return mons[self.monitor_index - 1]
 
     def list_monitors(self) -> list[dict[str, int]]:
-        """Return 1-indexed physical monitor bounds sorted by OS monitor index."""
-        sct = self._sct()
-        mons = sct.monitors
-        if len(mons) <= 1:
-            m = mons[0]
-            return [{"index": 1, "left": int(m["left"]), "top": int(m["top"]), "width": int(m["width"]), "height": int(m["height"])}]
+        """Return 1-indexed monitor bounds (primary monitor first)."""
         return [
             {
-                "index": i,
+                "index": int(m["index"]),
                 "left": int(m["left"]),
                 "top": int(m["top"]),
                 "width": int(m["width"]),
                 "height": int(m["height"]),
             }
-            for i, m in enumerate(mons[1:], start=1)
+            for m in self._backend.list_monitors()
         ]
 
     def monitor_count(self) -> int:
@@ -267,26 +788,19 @@ class MssScreen:
         tag = self.monitor_tag()
         return new_idx, total, f"已切换到 {new_idx}/{total} 号屏 {tag}".strip()
 
-    def _sct(self):
-        sct = getattr(self._tls, "sct", None)
-        if sct is None:
-            if sys.platform == "win32":
-                try:
-                    import ctypes
+    def _compute_or_get_thumb(self, bgr: Any, mon_idx: int, seq: int) -> bytes:
+        with self._thumb_lock:
+            if self._thumb_cache is not None and self._thumb_seq == seq and self._thumb_mon == mon_idx:
+                return self._thumb_cache
+        import cv2
 
-                    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-                except Exception:
-                    try:
-                        import ctypes
-
-                        ctypes.windll.user32.SetProcessDPIAware()
-                    except Exception:
-                        pass
-            import mss
-
-            sct = mss.mss()
-            self._tls.sct = sct
-        return sct
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        thumb = cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).tobytes()
+        with self._thumb_lock:
+            self._thumb_cache = thumb
+            self._thumb_seq = seq
+            self._thumb_mon = mon_idx
+        return thumb
 
     @staticmethod
     def _overlay_ruler_cv2(
@@ -359,7 +873,7 @@ class MssScreen:
         import cv2
 
         jpeg = b""
-        for quality in (75, 65, 55, 40):
+        for quality in (65, 55, 45, 35):
             ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
             if ok:
                 jpeg = buf.tobytes()
@@ -368,78 +882,34 @@ class MssScreen:
         return jpeg
 
     def grab_thumb(self) -> bytes:
-        """Ultra-fast 96x60 grayscale thumbnail only (skips 1024px resize, grid, and JPEG)."""
-        sct = self._sct()
-        mon = self._active_monitor(sct)
-        raw = sct.grab(mon)
-        try:
-            import cv2
-            import numpy as np
-
-            bgra = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((raw.height, raw.width, 4))
-            gray = cv2.cvtColor(bgra[:, :, :3], cv2.COLOR_BGR2GRAY)
-            return cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).tobytes()
-        except ImportError:
-            from PIL import Image
-
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-            return img.convert("L").resize(THUMB_SIZE, Image.Resampling.BILINEAR).tobytes()
+        """Ultra-fast 96x60 grayscale thumbnail (seq-cached: ~0.002ms when static, ~1.5ms when changed)."""
+        bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
+        return self._compute_or_get_thumb(bgr, int(mon.get("index", self.monitor_index)), seq)
 
     def grab(self, marker: tuple[int, int] | None = None) -> CapturedFrame:
-        sct = self._sct()
-        mon = self._active_monitor(sct)
-        raw = sct.grab(mon)
+        import cv2
 
-        try:
-            import cv2
-            import numpy as np
+        raw_bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
+        thumb = self._compute_or_get_thumb(raw_bgr, int(mon.get("index", self.monitor_index)), seq)
 
-            bgra = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((raw.height, raw.width, 4))
-            bgr = bgra[:, :, :3]
-            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            thumb = cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).tobytes()
+        h, w = raw_bgr.shape[:2]
+        long_edge = max(w, h)
+        if long_edge > self.max_edge:
+            scale = self.max_edge / long_edge
+            bgr = cv2.resize(
+                raw_bgr,
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            bgr = raw_bgr.copy()
 
-            h, w = bgr.shape[:2]
-            long_edge = max(w, h)
-            if long_edge > self.max_edge:
-                scale = self.max_edge / long_edge
-                bgr = cv2.resize(
-                    bgr,
-                    (max(1, round(w * scale)), max(1, round(h * scale))),
-                    interpolation=cv2.INTER_AREA,
-                )
-            else:
-                bgr = bgr.copy()
+        if self.show_grid:
+            self._overlay_ruler_cv2(bgr)
+        self._overlay_marker_cv2(bgr, marker)
 
-            if self.show_grid:
-                self._overlay_ruler_cv2(bgr)
-            self._overlay_marker_cv2(bgr, marker)
-
-            jpeg = self._encode_cv2(bgr)
-            out_w, out_h = bgr.shape[1], bgr.shape[0]
-        except ImportError:
-            from PIL import Image
-
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-            thumb = img.convert("L").resize(THUMB_SIZE, Image.Resampling.BILINEAR).tobytes()
-
-            w, h = img.size
-            long_edge = max(w, h)
-            if long_edge > self.max_edge:
-                scale = self.max_edge / long_edge
-                img = img.resize(
-                    (max(1, round(w * scale)), max(1, round(h * scale))),
-                    Image.Resampling.BILINEAR,
-                )
-
-            jpeg = b""
-            for quality in (75, 65, 55, 40):
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=quality, optimize=False)
-                jpeg = buf.getvalue()
-                if len(jpeg) <= self.max_bytes:
-                    break
-            out_w, out_h = img.width, img.height
+        jpeg = self._encode_cv2(bgr)
+        out_w, out_h = bgr.shape[1], bgr.shape[0]
 
         return CapturedFrame(
             jpeg=jpeg,
@@ -461,46 +931,36 @@ class MssScreen:
         y1: int,
         marker: tuple[int, int] | None = None,
     ) -> CapturedFrame:
-        """Crop normalized [x0..x1, y0..y1] from native high-DPI screen and resize to max_edge with GLOBAL 0..1000 ticks."""
+        """Crop normalized [x0..x1, y0..y1] from native screen and resize to max_edge with local 0..1000 ticks."""
         x0, x1 = max(0, min(999, int(x0))), max(1, min(1000, int(x1)))
         y0, y1 = max(0, min(999, int(y0))), max(1, min(1000, int(y1)))
         if x1 <= x0 + 20 or y1 <= y0 + 20:
             return self.grab(marker=marker)
 
-        sct = self._sct()
-        mon = self._active_monitor(sct)
-        raw = sct.grab(mon)
+        import cv2
 
-        try:
-            import cv2
-            import numpy as np
+        raw_bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
+        thumb = self._compute_or_get_thumb(raw_bgr, int(mon.get("index", self.monitor_index)), seq)
 
-            bgra = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((raw.height, raw.width, 4))
-            bgr = bgra[:, :, :3]
-            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            thumb = cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).tobytes()
-
-            h, w = bgr.shape[:2]
-            px0, px1 = round(w * x0 / 1000), max(1, round(w * x1 / 1000))
-            py0, py1 = round(h * y0 / 1000), max(1, round(h * y1 / 1000))
-            crop = bgr[py0:py1, px0:px1].copy()
-            ch, cw = crop.shape[:2]
-            scale = self.max_edge / max(1, max(cw, ch))
-            interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_CUBIC
-            zoomed = cv2.resize(
-                crop,
-                (max(1, round(cw * scale)), max(1, round(ch * scale))),
-                interpolation=interp,
-            )
-            # Draw standard image-local 0..1000 ruler so VLM grounding stays 100% aligned with its
-            # native 0..1000 coordinate head; actuator projects local coords back via frame.roi.
-            if self.show_grid:
-                self._overlay_ruler_cv2(zoomed, 0, 0, 1000, 1000, step_norm=100)
-            self._overlay_marker_cv2(zoomed, marker, x0, y0, x1, y1)
-            jpeg = self._encode_cv2(zoomed)
-            out_w, out_h = zoomed.shape[1], zoomed.shape[0]
-        except ImportError:
-            return self.grab(marker=marker)
+        h, w = raw_bgr.shape[:2]
+        px0, px1 = round(w * x0 / 1000), max(1, round(w * x1 / 1000))
+        py0, py1 = round(h * y0 / 1000), max(1, round(h * y1 / 1000))
+        crop = raw_bgr[py0:py1, px0:px1].copy()
+        ch, cw = crop.shape[:2]
+        scale = self.max_edge / max(1, max(cw, ch))
+        interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_CUBIC
+        zoomed = cv2.resize(
+            crop,
+            (max(1, round(cw * scale)), max(1, round(ch * scale))),
+            interpolation=interp,
+        )
+        # Draw standard image-local 0..1000 ruler so VLM grounding stays 100% aligned with its
+        # native 0..1000 coordinate head; actuator projects local coords back via frame.roi.
+        if self.show_grid:
+            self._overlay_ruler_cv2(zoomed, 0, 0, 1000, 1000, step_norm=100)
+        self._overlay_marker_cv2(zoomed, marker, x0, y0, x1, y1)
+        jpeg = self._encode_cv2(zoomed)
+        out_w, out_h = zoomed.shape[1], zoomed.shape[0]
 
         return CapturedFrame(
             jpeg=jpeg,
@@ -537,8 +997,7 @@ class MssScreen:
 
         Generous side/bottom padding keeps dropdown menus and dialog popovers visible inside the crop.
         """
-        sct = self._sct()
-        mon = self._active_monitor(sct)
+        mon = self._active_monitor()
         ml, mt, mw, mh = float(mon["left"]), float(mon["top"]), float(mon["width"]), float(mon["height"])
         if mw <= 0 or mh <= 0:
             return None
@@ -834,27 +1293,9 @@ def _cursor_position() -> tuple[float, float] | None:
 
 
 def _frontmost_window_rect() -> tuple[float, float, float, float] | None:
-    """Return (x, y, w, h) of the frontmost active window/dialog in logical screen coordinates."""
+    """Return (x, y, w, h) of the frontmost active window/dialog in logical screen coordinates (zero subprocess)."""
     if sys.platform == "darwin":
         try:
-            asn = subprocess.run(
-                ["lsappinfo", "front"], capture_output=True, text=True, timeout=1.0
-            ).stdout.strip()
-            if not asn:
-                return None
-            out = subprocess.run(
-                ["lsappinfo", "info", "-only", "pid", asn], capture_output=True, text=True, timeout=1.0
-            ).stdout
-            pid = 0
-            for line in out.splitlines():
-                if "pid" in line and "=" in line:
-                    rhs = line.split("=", 1)[1].strip().split()[0]
-                    if rhs.isdigit():
-                        pid = int(rhs)
-                        break
-            if pid <= 0:
-                return None
-
             cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
             cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
             cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
@@ -867,6 +1308,8 @@ def _frontmost_window_rect() -> tuple[float, float, float, float] | None:
             cf.CFDictionaryGetValue.restype = ctypes.c_void_p
             cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
             cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
             cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
             cf.CFNumberGetValue.restype = ctypes.c_bool
             cf.CFRelease.argtypes = [ctypes.c_void_p]
@@ -882,24 +1325,40 @@ def _frontmost_window_rect() -> tuple[float, float, float, float] | None:
             cg.CGRectMakeWithDictionaryRepresentation.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CGRect)]
             cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
 
+            k_owner = cf.CFStringCreateWithCString(None, b"kCGWindowOwnerName", 0x08000100)
             k_pid = cf.CFStringCreateWithCString(None, b"kCGWindowOwnerPID", 0x08000100)
             k_layer = cf.CFStringCreateWithCString(None, b"kCGWindowLayer", 0x08000100)
             k_bounds = cf.CFStringCreateWithCString(None, b"kCGWindowBounds", 0x08000100)
             arr = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
+            buf = ctypes.create_string_buffer(256)
             try:
                 n = cf.CFArrayGetCount(arr) if arr else 0
+                front_pid = 0
                 for i in range(n):
                     d = cf.CFArrayGetValueAtIndex(arr, i)
-                    v_pid = cf.CFDictionaryGetValue(d, k_pid)
                     v_layer = cf.CFDictionaryGetValue(d, k_layer)
-                    if not v_pid or not v_layer:
+                    v_owner = cf.CFDictionaryGetValue(d, k_owner)
+                    if not v_layer or not v_owner:
                         continue
-                    wpid = ctypes.c_int(0)
                     wlayer = ctypes.c_int(0)
-                    cf.CFNumberGetValue(v_pid, 3, ctypes.byref(wpid))
                     cf.CFNumberGetValue(v_layer, 3, ctypes.byref(wlayer))
-                    if wpid.value != pid or not (0 <= wlayer.value <= 10):
+                    if not (0 <= wlayer.value <= 10):
                         continue
+                    owner = buf.value.decode("utf-8", "ignore") if cf.CFStringGetCString(v_owner, buf, 256, 0x08000100) else ""
+                    if owner.strip().lower() in _MAC_IGNORED_OWNERS:
+                        continue
+                    v_pid = cf.CFDictionaryGetValue(d, k_pid)
+                    wpid = ctypes.c_int(0)
+                    if v_pid:
+                        cf.CFNumberGetValue(v_pid, 3, ctypes.byref(wpid))
+                    if wpid.value <= 0:
+                        continue
+                    if front_pid == 0:
+                        if wlayer.value != 0:
+                            continue
+                        front_pid = wpid.value
+                    elif wpid.value != front_pid:
+                        break
                     v_b = cf.CFDictionaryGetValue(d, k_bounds)
                     rect = _CGRect()
                     if v_b and cg.CGRectMakeWithDictionaryRepresentation(v_b, ctypes.byref(rect)):
@@ -909,6 +1368,7 @@ def _frontmost_window_rect() -> tuple[float, float, float, float] | None:
             finally:
                 if arr:
                     cf.CFRelease(arr)
+                cf.CFRelease(k_owner)
                 cf.CFRelease(k_pid)
                 cf.CFRelease(k_layer)
                 cf.CFRelease(k_bounds)

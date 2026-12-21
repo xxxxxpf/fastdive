@@ -1,4 +1,5 @@
 .env
+plan.md
 last_run.log
 __pycache__/
 *.pyc

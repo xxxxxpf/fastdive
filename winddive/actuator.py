@@ -445,12 +445,12 @@ class WindowsActuator:
                 for i in range(0, len(utf16), 2):
                     unit = int.from_bytes(utf16[i : i + 2], "little")
                     self._send([self._key(0, unit, 0x0004), self._key(0, unit, 0x0004 | 0x0002)])
-                    time.sleep(0.008)
+                    time.sleep(0.005)
             elif op == "p":
                 self._set_clipboard_win(args["text"])
                 vks = [self._VK["ctrl"], self._VK["v"]]
                 self._send([self._key(vk, 0, 0) for vk in vks] + [self._key(vk, 0, 0x0002) for vk in reversed(vks)])
-                time.sleep(0.03)
+                time.sleep(0.02)
             elif op == "k":
                 keys = [k.strip() for k in args["keys"].split("+") if k.strip()]
                 vks = [self._VK[k] for k in keys]
@@ -664,7 +664,7 @@ class MacOSActuator:
                 self._asvc.CGEventSetIntegerValueField(ev, 1, click_state)
             self._post(ev)
             if is_move:
-                time.sleep(0.015)
+                time.sleep(0.008)
                 self._last_agent_pos = self._cursor_pos()
                 self._last_move_at = time.monotonic()
         finally:
@@ -682,20 +682,20 @@ class MacOSActuator:
             elif op == "c":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
                 self._mouse_event(5, float(px), float(py))
-                time.sleep(0.012)
+                time.sleep(0.005)
                 self._mouse_event(1, float(px), float(py), 0, 1)  # LeftMouseDown
-                time.sleep(0.014)
+                time.sleep(0.008)
                 self._mouse_event(2, float(px), float(py), 0, 1)  # LeftMouseUp
             elif op == "dc":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
                 self._mouse_event(5, float(px), float(py))
-                time.sleep(0.018)
+                time.sleep(0.01)
                 for cs in (1, 2):
                     self._mouse_event(1, float(px), float(py), 0, cs)
-                    time.sleep(0.015)
+                    time.sleep(0.01)
                     self._mouse_event(2, float(px), float(py), 0, cs)
                     if cs == 1:
-                        time.sleep(0.045)
+                        time.sleep(0.035)
             elif op == "rc":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
                 self._mouse_event(5, float(px), float(py))
@@ -721,7 +721,7 @@ class MacOSActuator:
                 pt = self._CGPoint(float(px), float(py))
                 # Never call CGWarpMouseCursorPosition here: macOS suppresses local HID events for 250ms after warp!
                 self._mouse_event(5, float(px), float(py))
-                time.sleep(0.012)
+                time.sleep(0.006)
                 dy = int(args["dy"])
                 if dy != 0:
                     # Discrete line-unit mouse wheel (kCGScrollEventUnitLine=1, wheelCount=1, IsContinuous=0):
@@ -749,7 +749,7 @@ class MacOSActuator:
                         ev = self._asvc.CGEventCreateKeyboardEvent(None, 0, down)
                         self._asvc.CGEventKeyboardSetUnicodeString(ev, 1, buf)
                         self._post(ev)
-                    time.sleep(0.006)
+                    time.sleep(0.004)
             elif op == "p":
                 import os as _os
 
@@ -765,10 +765,10 @@ class MacOSActuator:
                     ev = self._asvc.CGEventCreateKeyboardEvent(None, v_kc, down)
                     self._asvc.CGEventSetFlags(ev, cmd_flag)
                     self._post(ev)
-                    time.sleep(0.008)
+                    time.sleep(0.006)
                 ev = self._asvc.CGEventCreateKeyboardEvent(None, cmd_kc, False)
                 self._post(ev)
-                time.sleep(0.03)
+                time.sleep(0.02)
             elif op == "k":
                 parts = [k.strip() for k in args["keys"].split("+") if k.strip()]
                 flags = 0

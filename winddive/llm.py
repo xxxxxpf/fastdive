@@ -1,10 +1,10 @@
-"""Zero-dependency async streaming LLM co-processor (DeepSeek-V4.1-Flash-1214 / OpenAI SSE).
+"""Zero-dependency standalone OpenAI-compatible async streaming LLM co-processor.
 
-Designed as FastDive's "Slow-Brain" content generator paired with Omni Realtime's "Fast-Eye":
-- Starts streaming immediately in a background thread when Omni emits `llm [mode] "prompt"`.
-- Optionally attaches the latest 1024px screenshot so the LLM can read emails, docs, or code errors directly.
-- Buffers incremental content chunks so Omni can open apps / focus editors in parallel, then `flush`
-  streams paragraphs into the active editor (or writes clean code straight to disk).
+Designed as WindDive's independent "Slow-Brain" content generator paired with any Realtime "Fast-Eye":
+- Completely decoupled from the Realtime endpoint and credentials (`LLMConfig` / `WINDDIVE_LLM_*`).
+- Works with any OpenAI-compatible Chat Completions SSE endpoint (cloud APIs, OpenRouter, local vLLM/SGLang/Ollama).
+- Starts streaming immediately in a background thread when the main engine emits `llm [mode] "prompt"`.
+- Optionally attaches the latest 1024px screenshot so multimodal LLMs can read emails, docs, or code errors directly.
 - Supports instant cancellation on voice barge-in, HUD stop/pause, or user takeover.
 """
 
@@ -13,41 +13,43 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from pathlib import Path
+from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
 
-from .config import Config
 from .usage import UsageTracker
 
 _SYSTEM_PROMPTS: dict[str, str] = {
     "text": (
-        "你是 FastDive 的专业中文/英文写作助手，负责直接生成可立刻粘贴到文档、邮件、聊天框或笔记里的最终正文。\n"
+        "你是 WindDive 的专业中文/英文写作助手，负责直接生成可立刻粘贴到文档、邮件、聊天框或笔记里的最终正文。\n"
         "严格要求：\n"
         "1. 直接输出正文内容，严禁任何开场寒暄（如“好的”“以下是为您准备的”）或结尾客套话（如“希望对您有帮助”）。\n"
         "2. 除非用户明确要求 Markdown，否则使用干净的纯文本分段排版（不要使用 **加粗**、### 标题符号或多余代码围栏）。\n"
         "3. 如果附带了用户当前屏幕截图，请结合屏幕里的邮件、文档、页面或上下文准确起草内容。"
     ),
     "screen": (
-        "你是 FastDive 的看屏写作与分析助手，负责根据用户当前屏幕截图直接产出可立刻粘贴的最终正文（如邮件回复、页面总结、文档改写或报错修复建议）。\n"
+        "你是 WindDive 的看屏写作与分析助手，负责根据用户当前屏幕截图直接产出可立刻粘贴的最终正文（如邮件回复、页面总结、文档改写或报错修复建议）。\n"
         "严格要求：\n"
         "1. 紧扣截图中的真实内容起草，不编造截图中不存在的事实。\n"
         "2. 直接输出正文内容，严禁任何开场寒暄或结尾客套话。\n"
         "3. 除非明确要求 Markdown，否则使用干净的纯文本分段排版。"
     ),
     "think": (
-        "你是 FastDive 的深度分析与长文写作助手，负责产出结构严谨、观点扎实、可直接粘贴使用的最终正文。\n"
+        "你是 WindDive 的深度分析与长文写作助手，负责产出结构严谨、观点扎实、可直接粘贴使用的最终正文。\n"
         "严格要求：\n"
         "1. 直接输出正文，严禁开场寒暄或结尾客套。\n"
         "2. 除非明确要求 Markdown，否则使用清晰自然的纯文本分段与序号排版。\n"
         "3. 若附带屏幕截图，请基于截图中的真实内容进行分析或起草，不要编造未出现的事实。"
     ),
     "code": (
-        "你是 FastDive 的专业代码生成助手，负责产出可直接粘贴到 IDE 或直接保存运行的完整代码。\n"
+        "你是 WindDive 的专业代码生成助手，负责产出可直接粘贴到 IDE 或直接保存运行的完整代码。\n"
         "严格要求：\n"
         "1. 只输出完整、规范、可直接运行的代码，不要在代码前后添加解释性废话。\n"
         "2. 保持规范缩进与必要简短注释。\n"
@@ -61,9 +63,133 @@ _SCREEN_CUE_RE = re.compile(
 )
 
 
+def _load_dotenv_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in values:
+            values[k] = v
+    return values
+
+
+def _parse_extra_headers(raw: str) -> tuple[tuple[str, str], ...]:
+    raw = (raw or "").strip()
+    if not raw:
+        return ()
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return ()
+    if not isinstance(obj, dict):
+        return ()
+    out: list[tuple[str, str]] = []
+    for k, v in obj.items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if ks and vs:
+            out.append((ks, vs))
+    return tuple(out)
+
+
+def normalize_llm_endpoint(base_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL into a full /chat/completions endpoint."""
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    parsed = urlsplit(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("WINDDIVE_LLM_BASE_URL 必须是合法的 http:// 或 https:// 地址。")
+    if base.endswith("/chat/completions"):
+        return base
+    return f"{base}/chat/completions"
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    """Standalone configuration for any OpenAI-compatible streaming Chat Completions LLM."""
+
+    enabled: bool = True
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    max_tokens: int = 4096
+    timeout_s: float = 45.0
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    thinking_param: str = "none"  # "none" | "enable_thinking" | "reasoning_effort"
+
+    @property
+    def endpoint(self) -> str:
+        if not (self.base_url or "").strip():
+            return ""
+        return normalize_llm_endpoint(self.base_url)
+
+    @property
+    def is_configured(self) -> bool:
+        if not self.enabled or not (self.model or "").strip() or not (self.base_url or "").strip():
+            return False
+        try:
+            ep = self.endpoint
+        except ValueError:
+            return False
+        if ep.startswith("https://") and not (self.api_key or "").strip():
+            return False
+        return True
+
+    def validate(self) -> None:
+        ep = self.endpoint
+        if not ep:
+            raise ValueError("请配置有效的 WINDDIVE_LLM_BASE_URL。")
+        if not (self.model or "").strip():
+            raise ValueError("请配置有效的 WINDDIVE_LLM_MODEL。")
+        key = (self.api_key or "").strip()
+        if ep.startswith("https://"):
+            if not key or not key.isascii() or not key.isprintable() or " " in key:
+                raise ValueError("请配置有效的 WINDDIVE_LLM_API_KEY。")
+
+    @classmethod
+    def load(cls, root: Path | None = None, **overrides: Any) -> "LLMConfig":
+        base = root or Path(__file__).resolve().parent.parent
+        dotenv = _load_dotenv_file(base / ".env")
+
+        def get(name: str, default: str = "") -> str:
+            return (os.environ.get(name) or dotenv.get(name) or default).strip()
+
+        raw_max = get("WINDDIVE_LLM_MAX_TOKENS")
+        max_tokens = int(raw_max) if raw_max.isdigit() and int(raw_max) >= 256 else 4096
+        raw_timeout = get("WINDDIVE_LLM_TIMEOUT")
+        try:
+            timeout_s = max(5.0, float(raw_timeout)) if raw_timeout else 45.0
+        except ValueError:
+            timeout_s = 45.0
+
+        raw_tp = get("WINDDIVE_LLM_THINKING_PARAM", default="none").lower()
+        thinking_param = raw_tp if raw_tp in ("none", "enable_thinking", "reasoning_effort") else "none"
+
+        kwargs: dict[str, Any] = dict(
+            enabled=get("WINDDIVE_LLM_ENABLED", default="1").lower() not in ("0", "false", "no", "off"),
+            base_url=get("WINDDIVE_LLM_BASE_URL"),
+            api_key=get("WINDDIVE_LLM_API_KEY"),
+            model=get("WINDDIVE_LLM_MODEL"),
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+            extra_headers=_parse_extra_headers(get("WINDDIVE_LLM_HEADERS")),
+            thinking_param=thinking_param,
+        )
+        kwargs.update({k: v for k, v in overrides.items() if v is not None})
+        return cls(**kwargs)
+
+
 def needs_screen_context(mode: str, prompt: str) -> bool:
     """Attach the current screenshot only when mode is 'screen' or the prompt references on-screen content."""
     return mode == "screen" or bool(_SCREEN_CUE_RE.search(prompt or ""))
+
 
 _FENCE_START_RE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\s*\n")
 _FENCE_END_RE = re.compile(r"\n```\s*$")
@@ -76,7 +202,6 @@ def strip_code_fences(text: str) -> str:
     if m and _FENCE_END_RE.search(s):
         s = s[m.end() :]
         s = _FENCE_END_RE.sub("", s)
-        # Ensure we didn't have multiple separate fenced blocks with prose between them
         return s.strip("\r\n") + "\n"
     return text
 
@@ -117,7 +242,7 @@ class LLMJob:
     """Thread-safe streaming job state shared between background HTTP reader and async engine."""
 
     job_id: int
-    mode: str  # "text" | "code" | "think"
+    mode: str  # "text" | "code" | "screen" | "think"
     prompt: str
     model: str
     started_at: float = field(default_factory=time.perf_counter)
@@ -262,16 +387,16 @@ class LLMCoProcessor(Protocol):
 
 
 class StreamingLLMClient:
-    """Zero-dependency OpenAI-compatible SSE client targeting DeepSeek-V4.1-Flash-1214 on Bailian."""
+    """Zero-dependency generic OpenAI-compatible SSE streaming LLM client."""
 
     def __init__(
         self,
-        cfg: Config,
+        cfg: LLMConfig | Any,
         *,
         on_log: Callable[[str], None] = lambda _: None,
         usage_tracker: UsageTracker | None = None,
     ) -> None:
-        self.cfg = cfg
+        self.cfg: LLMConfig = cfg if isinstance(cfg, LLMConfig) else cfg.llm_config
         self.on_log = on_log
         self._usage = usage_tracker
         self._seq = 0
@@ -279,7 +404,7 @@ class StreamingLLMClient:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.cfg.llm_enabled and self.cfg.effective_llm_api_key and self.cfg.llm_endpoint)
+        return self.cfg.is_configured
 
     @property
     def active_job(self) -> LLMJob | None:
@@ -306,26 +431,26 @@ class StreamingLLMClient:
             job_id=self._seq,
             mode=mode_norm,
             prompt=prompt,
-            model=self.cfg.llm_model,
+            model=self.cfg.model,
         )
         self._active = job
 
         if not self.enabled:
-            job.mark_done(error="未启用或未配置 LLM API Key / 端点")
+            job.mark_done(error="未启用或未配置独立的 LLM 端点/模型/API Key (WINDDIVE_LLM_*)")
             return job
 
         t = threading.Thread(
             target=self._run_stream,
             args=(job, image_jpeg),
-            name=f"fastdive-llm-{job.job_id}",
+            name=f"winddive-llm-{job.job_id}",
             daemon=True,
         )
         t.start()
         return job
 
     def _run_stream(self, job: LLMJob, image_jpeg: bytes | None) -> None:
-        endpoint = self.cfg.llm_endpoint
-        api_key = self.cfg.effective_llm_api_key
+        endpoint = self.cfg.endpoint
+        api_key = (self.cfg.api_key or "").strip()
         sys_prompt = _SYSTEM_PROMPTS.get(job.mode, _SYSTEM_PROMPTS["text"])
 
         if image_jpeg:
@@ -337,10 +462,8 @@ class StreamingLLMClient:
         else:
             user_content = job.prompt
 
-        # Only `think` enables extended reasoning (with high token headroom so reasoning never starves content).
-        # `text` / `code` / `screen` run direct high-speed streaming (~400ms TTFT, 200+ tok/s).
         enable_thinking = job.mode == "think"
-        max_tokens = max(self.cfg.llm_max_tokens, 16384) if enable_thinking else max(self.cfg.llm_max_tokens, 8192)
+        max_tokens = max(self.cfg.max_tokens, 16384) if enable_thinking else max(self.cfg.max_tokens, 8192)
         payload: dict[str, object] = {
             "model": job.model,
             "messages": [
@@ -350,21 +473,27 @@ class StreamingLLMClient:
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": max_tokens,
-            "enable_thinking": enable_thinking,
         }
+        if self.cfg.thinking_param == "enable_thinking":
+            payload["enable_thinking"] = enable_thinking
+        elif self.cfg.thinking_param == "reasoning_effort":
+            payload["reasoning_effort"] = "high" if enable_thinking else "none"
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        for hk, hv in self.cfg.extra_headers:
+            headers[hk] = hv
 
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
         usage: dict | None = None
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=self.cfg.timeout_s) as resp:
                 for raw in resp:
                     if job.is_cancelled:
                         return

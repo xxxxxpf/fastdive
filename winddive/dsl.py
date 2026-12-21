@@ -14,7 +14,7 @@ Action DSL (3-6 tokens per line, coordinates normalized to 0..1000):
     k ctrl+c          press key or shortcut chord
     o "app_or_url"    open local app or http(s) URL directly
     w 200             wait ms (max 2000)
-    llm [mode] "req"  start background streaming LLM (DeepSeek) draft (mode: text|code|think)
+    llm [mode] "req"  start background streaming LLM draft (mode: text|code|screen|think)
     flush ["path"]    stream-paste active LLM draft into focused editor, or write directly to path
     read ["text"]     read active LLM summary/intro aloud (or read literal text aloud without pasting)
     say "reply"       show short message without ending
@@ -225,7 +225,7 @@ def parse_line(raw_line: str) -> Action | None:
         "wait": "w",
         "gen": "llm",
         "ds": "llm",
-        "deepseek": "llm",
+        "writer": "llm",
         "llm_paste": "flush",
         "write_file": "flush",
         "speak": "read",

@@ -1,14 +1,15 @@
 """Preflight environment doctor (fast 1s checks + optional PySide6 setup guide).
 
-Checks 5 essentials before starting voice control:
-1. Bailian API credentials (DASHSCOPE_API_KEY + DASHSCOPE_WORKSPACE_ID / REALTIME_URL)
-2. Screen recording permission (macOS CGPreflightScreenCaptureAccess / Windows mss probe)
-3. Accessibility / input control permission (macOS AXIsProcessTrusted / Windows SendInput)
-4. Default microphone availability (sounddevice input query)
-5. Local OS TTS voice readiness (macOS `say` / Windows PowerShell SAPI)
+Checks essentials before starting voice control:
+1. Realtime API credentials (WINDDIVE_REALTIME_URL + WINDDIVE_REALTIME_API_KEY / MODEL)
+2. Independent LLM co-processor configuration (optional: WINDDIVE_LLM_BASE_URL / API_KEY / MODEL)
+3. Screen recording permission / native GPU capture (macOS ScreenCaptureKit / Windows DXGI dxcam)
+4. Accessibility / input control permission (macOS AXIsProcessTrusted / Windows SendInput)
+5. Default microphone availability (sounddevice input query)
+6. Local OS TTS voice readiness (macOS `say` / Windows PowerShell SAPI)
 
 Silent when everything passes; pops up a clean dark PySide6 guide when a critical item is missing
-or when launched explicitly via `python -m fastdive.cli doctor` / HUD right-click menu.
+or when launched explicitly via `python -m winddive doctor` / HUD right-click menu.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .config import Config
 from .prefs import DEFAULT_ENV_PATH, save_dotenv_values
@@ -89,46 +91,83 @@ def open_system_privacy_pane(kind: str) -> bool:
 
 
 def run_preflight_checks(cfg: Config) -> list[CheckResult]:
-    """Run all 5 lightweight environment checks (<200ms total, never triggers blocking prompts)."""
+    """Run all lightweight environment checks (<200ms total, never triggers blocking prompts)."""
     results: list[CheckResult] = []
 
-    # 1. Bailian API credentials
+    # 1. Generic Realtime API credentials
     try:
         cfg.validate()
-        ws = cfg.workspace_id or "自定义 WSS"
-        results.append(CheckResult("credentials", "百炼 API 凭证", "ok", f"已配置 ({ws})"))
+        host = urlsplit(cfg.endpoint).netloc or "自定义 WSS"
+        results.append(CheckResult("credentials", "Realtime API 凭证", "ok", f"已配置 ({host} · {cfg.effective_model_name})"))
     except Exception as exc:
-        results.append(CheckResult("credentials", "百炼 API 凭证", "error", str(exc)))
+        results.append(CheckResult("credentials", "Realtime API 凭证", "error", str(exc)))
 
-    # 2. Screen recording permission / mss capture
+    # 2. Optional independent LLM co-processor
+    if not cfg.llm_enabled:
+        results.append(CheckResult("llm", "独立 LLM 协处理器", "warn", "已关闭（仅使用 Realtime 主脑）"))
+    elif cfg.llm_config.is_configured:
+        llm_host = urlsplit(cfg.llm_endpoint).netloc or "自定义端点"
+        results.append(CheckResult("llm", "独立 LLM 协处理器", "ok", f"已配置 ({llm_host} · {cfg.llm_model})"))
+    else:
+        results.append(
+            CheckResult(
+                "llm",
+                "独立 LLM 协处理器",
+                "warn",
+                "未配置（可选，配置 WINDDIVE_LLM_BASE_URL / MODEL / API_KEY 可启用后台写作/写代码）",
+            )
+        )
+
+    # 3. Screen recording permission & native capture backend
     if sys.platform == "darwin":
         ok_scr = _mac_screen_recording_ok()
-        if ok_scr is True:
-            results.append(CheckResult("screen", "屏幕录制权限", "ok", "已授权"))
-        elif ok_scr is False:
+        sck_ok = True
+        sck_err = ""
+        try:
+            import ScreenCaptureKit  # noqa: F401
+        except Exception as exc:
+            sck_ok = False
+            sck_err = str(exc)
+        if ok_scr is False:
             results.append(
                 CheckResult(
                     "screen",
-                    "屏幕录制权限",
+                    "屏幕录制权限 (ScreenCaptureKit)",
                     "error",
                     "未授权（请为当前终端/Python 勾选屏幕录制并重启终端）",
                     action_label="打开系统设置",
                     action_target="screen",
                 )
             )
+        elif not sck_ok:
+            results.append(
+                CheckResult(
+                    "screen",
+                    "屏幕采集 (ScreenCaptureKit)",
+                    "error",
+                    f"缺少依赖 pyobjc-framework-ScreenCaptureKit ({sck_err})，请运行 pip install -r requirements.txt",
+                )
+            )
+        elif ok_scr is True:
+            results.append(CheckResult("screen", "屏幕采集 (ScreenCaptureKit)", "ok", "已授权且就绪"))
         else:
-            results.append(CheckResult("screen", "屏幕录制权限", "warn", "无法检测，请确保已授权"))
+            results.append(CheckResult("screen", "屏幕采集 (ScreenCaptureKit)", "warn", "无法检测权限，请确保已授权"))
     else:
         try:
-            import mss
+            from .screen import NativeScreen
 
-            with mss.mss() as sct:
-                cnt = max(1, len(sct.monitors) - 1)
-            results.append(CheckResult("screen", "屏幕采集 (mss)", "ok", f"正常（检测到 {cnt} 块显示器）"))
+            scr = NativeScreen()
+            try:
+                cnt = scr.monitor_count()
+            finally:
+                scr.close()
+            results.append(
+                CheckResult("screen", f"屏幕采集 ({scr.backend_name})", "ok", f"正常（检测到 {cnt} 块显示器）")
+            )
         except Exception as exc:
-            results.append(CheckResult("screen", "屏幕采集 (mss)", "error", f"采集失败: {exc}"))
+            results.append(CheckResult("screen", "屏幕采集 (DXGI / dxcam)", "error", f"采集失败: {exc}"))
 
-    # 3. Accessibility / input control
+    # 4. Accessibility / input control
     if sys.platform == "darwin":
         ok_ax = _mac_accessibility_ok()
         if ok_ax is True:
@@ -149,7 +188,7 @@ def run_preflight_checks(cfg: Config) -> list[CheckResult]:
     else:
         results.append(CheckResult("accessibility", "键鼠控制 (Win32)", "ok", "就绪（操控管理员软件需管理员终端）"))
 
-    # 4. Microphone input
+    # 5. Microphone input
     try:
         import sounddevice as sd
 
@@ -169,7 +208,7 @@ def run_preflight_checks(cfg: Config) -> list[CheckResult]:
             )
         )
 
-    # 5. Local OS TTS
+    # 6. Local OS TTS
     if sys.platform == "darwin":
         if shutil.which("say"):
             results.append(CheckResult("tts", "本地语音播报", "ok", "macOS 原生 say 就绪（零费用）"))
@@ -192,13 +231,13 @@ def has_critical_issues(results: list[CheckResult]) -> bool:
 
 def format_doctor_report(results: list[CheckResult]) -> str:
     icons = {"ok": "✓", "warn": "!", "error": "✗"}
-    lines = ["FastDive 启动环境体检报告："]
+    lines = ["WindDive 启动环境体检报告："]
     for r in results:
-        lines.append(f"  [{icons.get(r.status, '?')}] {r.title:<10} : {r.detail}")
+        lines.append(f"  [{icons.get(r.status, '?')}] {r.title:<12} : {r.detail}")
     if has_critical_issues(results):
         lines.append("提示：存在未通过项，请按上述指引补齐后再开始语音操控。")
     else:
-        lines.append("全部检查通过，可以流畅使用 FastDive！")
+        lines.append("全部关键检查通过，可以流畅使用 WindDive！")
     return "\n".join(lines)
 
 
@@ -228,8 +267,8 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     font_family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 
     dlg = QDialog()
-    dlg.setWindowTitle("FastDive 环境体检与快速配置")
-    dlg.setFixedWidth(520)
+    dlg.setWindowTitle("WindDive 环境体检与快速配置")
+    dlg.setFixedWidth(540)
     dlg.setStyleSheet(
         f"""
         QDialog {{
@@ -292,9 +331,9 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     root_layout.setContentsMargins(20, 18, 20, 18)
     root_layout.setSpacing(12)
 
-    title_lbl = QLabel("FastDive 启动环境体检")
+    title_lbl = QLabel("WindDive 启动环境体检")
     title_lbl.setFont(QFont(font_family, 15, QFont.Weight.Bold))
-    sub_lbl = QLabel("自动检测百炼凭证、系统权限、麦克风与本地语音，绿色即就绪。")
+    sub_lbl = QLabel("自动检测 Realtime / LLM 凭证、系统权限、麦克风与本地语音，绿色即就绪。")
     sub_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
     root_layout.addWidget(title_lbl)
     root_layout.addWidget(sub_lbl)
@@ -303,27 +342,49 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     checks_container.setSpacing(8)
     root_layout.addLayout(checks_container)
 
-    # Quick .env credential card
+    # Quick .env credential card (generic Realtime + independent LLM)
     env_card = QFrame()
     env_card.setObjectName("Card")
     env_lay = QVBoxLayout(env_card)
     env_lay.setContentsMargins(12, 10, 12, 10)
     env_lay.setSpacing(8)
-    env_title = QLabel("百炼凭证快速写入（保存到 .env）")
+    env_title = QLabel("通用 API 凭证快速写入（保存到 .env）")
     env_title.setStyleSheet("font-weight: bold; font-size: 12px; color: #CBD5E1;")
     env_lay.addWidget(env_title)
 
     cfg0 = Config.load(root=root_dir)
-    key_input = QLineEdit()
-    key_input.setPlaceholderText("DASHSCOPE_API_KEY (sk-...)")
-    key_input.setEchoMode(QLineEdit.EchoMode.Password)
-    if cfg0.api_key:
-        key_input.setText(cfg0.api_key)
 
-    ws_input = QLineEdit()
-    ws_input.setPlaceholderText("DASHSCOPE_WORKSPACE_ID (例如 llm-xxxx)")
-    if cfg0.workspace_id:
-        ws_input.setText(cfg0.workspace_id)
+    rt_url_input = QLineEdit()
+    rt_url_input.setPlaceholderText("WINDDIVE_REALTIME_URL (wss://.../realtime)")
+    if cfg0.realtime_url:
+        rt_url_input.setText(cfg0.realtime_url)
+
+    rt_key_input = QLineEdit()
+    rt_key_input.setPlaceholderText("WINDDIVE_REALTIME_API_KEY (sk-...)")
+    rt_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+    if cfg0.api_key:
+        rt_key_input.setText(cfg0.api_key)
+
+    rt_model_input = QLineEdit()
+    rt_model_input.setPlaceholderText("WINDDIVE_REALTIME_MODEL (可选，若 URL 已含 model= 可留空)")
+    if cfg0.model:
+        rt_model_input.setText(cfg0.model)
+
+    llm_url_input = QLineEdit()
+    llm_url_input.setPlaceholderText("WINDDIVE_LLM_BASE_URL (可选，独立 OpenAI 兼容 https://.../v1)")
+    if cfg0.llm_base_url:
+        llm_url_input.setText(cfg0.llm_base_url)
+
+    llm_key_input = QLineEdit()
+    llm_key_input.setPlaceholderText("WINDDIVE_LLM_API_KEY (可选)")
+    llm_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+    if cfg0.llm_api_key:
+        llm_key_input.setText(cfg0.llm_api_key)
+
+    llm_model_input = QLineEdit()
+    llm_model_input.setPlaceholderText("WINDDIVE_LLM_MODEL (可选)")
+    if cfg0.llm_model:
+        llm_model_input.setText(cfg0.llm_model)
 
     save_row = QHBoxLayout()
     save_hint = QLabel("")
@@ -332,8 +393,8 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     save_row.addWidget(save_hint, 1)
     save_row.addWidget(save_btn)
 
-    env_lay.addWidget(key_input)
-    env_lay.addWidget(ws_input)
+    for w in (rt_url_input, rt_key_input, rt_model_input, llm_url_input, llm_key_input, llm_model_input):
+        env_lay.addWidget(w)
     env_lay.addLayout(save_row)
     root_layout.addWidget(env_card)
 
@@ -341,7 +402,7 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     btn_row = QHBoxLayout()
     recheck_btn = QPushButton("重新检测")
     close_btn = QPushButton("退出" if allow_continue else "关闭")
-    continue_btn = QPushButton("继续启动 FastDive")
+    continue_btn = QPushButton("继续启动 WindDive")
     continue_btn.setObjectName("Primary")
     btn_row.addWidget(recheck_btn)
     btn_row.addStretch(1)
@@ -398,13 +459,20 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
 
     def on_save_env() -> None:
         updates: dict[str, str] = {}
-        if key_input.text().strip():
-            updates["DASHSCOPE_API_KEY"] = key_input.text().strip()
-        if ws_input.text().strip():
-            updates["DASHSCOPE_WORKSPACE_ID"] = ws_input.text().strip()
+        for k, widget in (
+            ("WINDDIVE_REALTIME_URL", rt_url_input),
+            ("WINDDIVE_REALTIME_API_KEY", rt_key_input),
+            ("WINDDIVE_REALTIME_MODEL", rt_model_input),
+            ("WINDDIVE_LLM_BASE_URL", llm_url_input),
+            ("WINDDIVE_LLM_API_KEY", llm_key_input),
+            ("WINDDIVE_LLM_MODEL", llm_model_input),
+        ):
+            val = widget.text().strip()
+            if val:
+                updates[k] = val
         if not updates:
             save_hint.setStyleSheet("color: #F87171; font-size: 11px;")
-            save_hint.setText("请至少填写 API Key 或 Workspace ID")
+            save_hint.setText("请至少填写一项 API 配置")
             return
         save_dotenv_values(updates, env_path=env_path)
         save_hint.setStyleSheet("color: #34D399; font-size: 11px;")

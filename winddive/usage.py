@@ -1,8 +1,8 @@
 """Lightweight local API token usage tracker (JSONL persisted under .local/usage.jsonl).
 
 Captures real usage payloads returned by:
-- Bailian Qwen3.8-Omni-Flash-Realtime (main voice wire: source="omni", TTS wire: source="tts")
-- DeepSeek-V4.1-Flash-1214 slow-brain co-processor (source="llm")
+- Realtime WebSocket main wire (source="omni") & cloud TTS wire (source="tts")
+- Independent OpenAI-compatible LLM co-processor (source="llm")
 """
 
 from __future__ import annotations
@@ -16,13 +16,13 @@ from typing import Any
 
 DEFAULT_USAGE_PATH = Path(__file__).resolve().parent.parent / ".local" / "usage.jsonl"
 
-# Reference Bailian China-Beijing public rates (CNY per 1,000,000 tokens; estimates only)
+# Reference default rates (CNY per 1,000,000 tokens; estimates only, adjust to your provider)
 _OMNI_RATES = {
-    "input": 1.8,       # text / vision input
-    "cached": 0.36,     # 20% cache hit rate
-    "audio_in": 15.0,   # audio input
-    "output": 6.0,      # text output
-    "audio_out": 36.0,  # audio output (CloudSpeaker TTS)
+    "input": 1.5,       # text / image / video input
+    "cached": 0.30,     # cache hit estimate
+    "audio_in": 6.0,    # audio input
+    "output": 4.5,      # text output
+    "audio_out": 12.0,  # audio output (CloudSpeaker TTS)
 }
 _LLM_RATES = {
     "input": 1.0,
@@ -110,7 +110,7 @@ def _int_field(d: dict[str, Any] | None, *keys: str) -> int:
 
 
 def normalize_usage(usage: dict[str, Any] | None) -> dict[str, int] | None:
-    """Normalize Bailian Realtime / OpenAI-compatible usage dicts into uniform token counters."""
+    """Normalize Realtime / OpenAI-compatible usage dicts into uniform token counters."""
     if not isinstance(usage, dict) or not usage:
         return None
     inp = _int_field(usage, "input_tokens", "prompt_tokens")
@@ -188,7 +188,7 @@ class UsageTracker:
         parts: list[str] = []
         grand_total = 0
         grand_cny = 0.0
-        for src, label in (("omni", "Omni"), ("tts", "TTS"), ("llm", "DeepSeek")):
+        for src, label in (("omni", "Realtime"), ("tts", "TTS"), ("llm", "LLM")):
             b = snap.get(src)
             if not b or b["calls"] == 0:
                 continue
@@ -260,7 +260,7 @@ def format_usage_report(path: Path = DEFAULT_USAGE_PATH, *, days: int = 7) -> st
         out_lines = [f"=== {title} ==="]
         tot_all = 0
         cny_all = 0.0
-        for src, label in (("omni", "Omni 主脑"), ("tts", "CloudSpeaker 语音"), ("llm", "DeepSeek 写作/代码")):
+        for src, label in (("omni", "Realtime 主脑"), ("tts", "云端语音 TTS"), ("llm", "LLM 协处理器")):
             b = group.get(src)
             if not b or b["calls"] == 0:
                 continue
@@ -275,7 +275,7 @@ def format_usage_report(path: Path = DEFAULT_USAGE_PATH, *, days: int = 7) -> st
         out_lines.append(f"  {'合计':<18} | total={tot_all:,} tokens | 参考估算 ≈ ¥{cny_all:.3f}")
         return out_lines
 
-    lines: list[str] = [f"FastDive 本地 API Token 用量统计（数据源: {path}，共 {records} 条记录）", ""]
+    lines: list[str] = [f"WindDive 本地 API Token 用量统计（数据源: {path}，共 {records} 条记录）", ""]
     if today in by_day:
         lines.extend(_fmt_group(f"今日 ({today})", by_day[today]))
         lines.append("")
