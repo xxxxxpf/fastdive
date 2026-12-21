@@ -88,9 +88,11 @@ class Config:
     # Confirm-Before-Commit gate for irreversible actions (auto-cancels on timeout)
     confirm_enabled: bool = True
     confirm_timeout_s: float = 15.0
-    # Session handoff safely before Bailian's ~240s / ~50-frame sliding window limit
-    handoff_after_seconds: float = 200.0
-    handoff_after_images: int = 36
+    # Session handoff proactively keeps KV context compact (0ms pre-warmed cutover saves ~40% tokens)
+    handoff_after_seconds: float = 180.0
+    handoff_after_images: int = 18
+    # Idle auto-sleep disconnects cloud WebSocket after inactivity (0 = disabled)
+    idle_sleep_seconds: float = 300.0
     # Audio / VAD (higher threshold + 480ms silence avoids mid-sentence splits while staying snappy)
     vad_type: str = "server_vad"  # server_vad or semantic_vad
     vad_threshold: float = 0.72
@@ -102,12 +104,19 @@ class Config:
     auto_follow_monitor: bool = True
     ptt_enabled: bool = False  # Push-to-Talk: hold Right Option (macOS) / Right Alt (Win) or Ctrl+Shift+Space
     noise_gate_enabled: bool = True  # Local 100Hz high-pass + gentle adaptive noise floor gate
-    noise_gate_rms: float = 110.0
+    noise_gate_profile: str = "standard"  # "off" | "quiet" | "standard" | "office"
+    noise_gate_rms: float = 140.0
+    # Human-in-the-loop safety guards
+    mouse_takeover_enabled: bool = True  # Auto-yield control when user intentionally grabs the mouse
+    mouse_takeover_px: int = 90  # Euclidean cursor drift threshold (logical px) for takeover detection
+    privacy_shield_enabled: bool = True  # Auto-pause screen capture on password managers / banking / private windows
+    privacy_keywords: tuple[str, ...] = ()  # Optional extra comma-separated sensitive window keywords
     # Optional Bailian video compact mode: "" (omit / server default), "none", or "normal"
     video_compact: str = ""
     dry_run: bool = False
     speak_replies: bool = False
-    tts_voice: str = ""  # Optional Bailian realtime voice name (empty = server default, e.g. Tina)
+    tts_backend: str = "local"  # "local" (OS native TTS, default, 0 cost) or "cloud" (Bailian Realtime TTS)
+    tts_voice: str = ""  # Optional voice name (macOS/Win voice for local, or Bailian voice for cloud)
     # Slow-brain streaming LLM co-processor (long-form writing, code generation, vision-grounded drafting)
     llm_enabled: bool = True
     llm_model: str = LLM_MODEL
@@ -153,6 +162,41 @@ class Config:
         def get(name: str, default: str = "") -> str:
             return (os.environ.get(name) or dotenv.get(name) or default).strip()
 
+        from .prefs import load_prefs
+
+        prefs = load_prefs()
+        raw_priv_kw = get("FASTDIVE_PRIVACY_KEYWORDS")
+        env_kws = [k.strip() for k in re.split(r"[,，;；]+", raw_priv_kw) if k.strip()]
+        pref_kws = [
+            str(k).strip()
+            for k in (prefs.get("privacy_keywords") if isinstance(prefs.get("privacy_keywords"), list) else [])
+            if str(k).strip()
+        ]
+        seen_kw: set[str] = set()
+        merged_kws: list[str] = []
+        for k in (*env_kws, *pref_kws):
+            kl = k.lower()
+            if kl not in seen_kw:
+                seen_kw.add(kl)
+                merged_kws.append(k)
+        priv_keywords = tuple(merged_kws)
+
+        raw_ng_prof = get("FASTDIVE_NOISE_PROFILE") or str(prefs.get("noise_profile") or "")
+        ng_enabled = get("FASTDIVE_NOISE_GATE", default="1").lower() not in ("0", "false", "no", "off")
+        if raw_ng_prof.lower() in ("off", "quiet", "standard", "office"):
+            ng_profile = raw_ng_prof.lower()
+            ng_enabled = ng_profile != "off"
+        else:
+            ng_profile = "standard" if ng_enabled else "off"
+
+        raw_takeover_px = get("FASTDIVE_MOUSE_TAKEOVER_PX")
+        takeover_px = int(raw_takeover_px) if raw_takeover_px.isdigit() and int(raw_takeover_px) >= 20 else 90
+        raw_idle_sleep = get("FASTDIVE_IDLE_SLEEP_SECONDS")
+        try:
+            idle_sleep_s = max(0.0, float(raw_idle_sleep)) if raw_idle_sleep else 300.0
+        except ValueError:
+            idle_sleep_s = 300.0
+
         kwargs = dict(
             api_key=get("DASHSCOPE_API_KEY"),
             workspace_id=get("DASHSCOPE_WORKSPACE_ID"),
@@ -160,10 +204,19 @@ class Config:
             model=get("DASHSCOPE_REALTIME_MODEL", default=MODEL),
             video_compact=get("FASTDIVE_VIDEO_COMPACT"),
             vad_type=get("FASTDIVE_VAD_TYPE", default="server_vad"),
+            tts_backend=(
+                "cloud" if get("FASTDIVE_TTS", default="local").lower() == "cloud" else "local"
+            ),
             tts_voice=get("FASTDIVE_VOICE"),
             transcript_enabled=get("FASTDIVE_TRANSCRIPT", default="0").lower() in ("1", "true", "yes", "on"),
             ptt_enabled=get("FASTDIVE_PTT", default="0").lower() in ("1", "true", "yes", "on"),
-            noise_gate_enabled=get("FASTDIVE_NOISE_GATE", default="1").lower() not in ("0", "false", "no", "off"),
+            noise_gate_enabled=ng_enabled,
+            noise_gate_profile=ng_profile,
+            mouse_takeover_enabled=get("FASTDIVE_MOUSE_TAKEOVER", default="1").lower() not in ("0", "false", "no", "off"),
+            mouse_takeover_px=takeover_px,
+            privacy_shield_enabled=get("FASTDIVE_PRIVACY_SHIELD", default="1").lower() not in ("0", "false", "no", "off"),
+            privacy_keywords=priv_keywords,
+            idle_sleep_seconds=idle_sleep_s,
             llm_enabled=get("FASTDIVE_LLM_ENABLED", default="1").lower() not in ("0", "false", "no", "off"),
             llm_model=get("FASTDIVE_LLM_MODEL", default=LLM_MODEL),
             llm_api_key=get("FASTDIVE_LLM_API_KEY") or get("DEEPSEEK_API_KEY"),

@@ -1,12 +1,11 @@
-"""Bailian Qwen3.8-Omni-Flash-Realtime cloud voice speaker (24kHz streaming PCM).
+"""Cross-platform TTS speakers: zero-dep OS-native LocalSpeaker (default) and optional Bailian CloudSpeaker.
 
-Architecture:
-- Main control wire stays text-only (350ms TTFT, never reads DSL tokens like `c 500 500` aloud).
-- CloudSpeaker maintains a dedicated lightweight text->audio WebSocket on the exact same
-  Bailian endpoint (zero extra API keys/models), streaming 24kHz s16le mono PCM directly into
-  a low-latency sounddevice output ring buffer (~500ms first-audio latency).
-- Calling `stop()` clears the playback buffer in <1ms and cancels the in-flight cloud response
-  so user barge-in feels instantaneous.
+- LocalSpeaker (default): zero API cost, zero extra dependencies, ~30-60ms latency, <1ms barge-in.
+  * macOS: native `say` with automatic Chinese voice detection (e.g. Tingting).
+  * Windows: single persistent PowerShell `.NET System.Speech.Synthesis.SpeechSynthesizer` worker
+    with Base64 UTF-8 framing (zero cold-start per utterance, instant SpeakAsyncCancelAll barge-in).
+- CloudSpeaker (optional via --tts cloud / FASTDIVE_TTS=cloud): dedicated Bailian Qwen3.8-Omni
+  text->24kHz PCM streaming WebSocket for natural neural voice output.
 """
 
 from __future__ import annotations
@@ -15,7 +14,10 @@ import asyncio
 import base64
 import json
 import logging
+import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Protocol
@@ -183,9 +185,12 @@ class _PCMPlayer:
     def write(self, pcm24k: bytes) -> None:
         if not pcm24k:
             return
-        if self._stream is None:
-            self.open()
-        data = pcm24k if self._device_rate == OUTPUT_RATE else _resample_pcm16(pcm24k, OUTPUT_RATE, self._device_rate)
+        try:
+            if self._stream is None:
+                self.open()
+            data = pcm24k if self._device_rate == OUTPUT_RATE else _resample_pcm16(pcm24k, OUTPUT_RATE, self._device_rate)
+        except Exception:
+            return
         with self._lock:
             # Cap backlog to 60s to support smooth multi-sentence reading without runaway memory
             max_bytes = self._device_rate * 2 * 60
@@ -556,3 +561,342 @@ class CloudSpeaker:
                 return
             elif kind == "error":
                 raise RuntimeError(str(msg.get("error")))
+
+
+_WIN_TTS_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$s.Rate = 2
+$reqVoice = $env:FASTDIVE_LOCAL_VOICE
+if ($reqVoice) {
+    try { $s.SelectVoice($reqVoice) } catch {}
+} else {
+    $zh = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1
+    if ($zh) { try { $s.SelectVoice($zh.VoiceInfo.Name) } catch {} }
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ($line -eq 'QUIT') {
+        $s.SpeakAsyncCancelAll()
+        break
+    } elseif ($line -eq 'STOP') {
+        $s.SpeakAsyncCancelAll()
+    } elseif ($line.StartsWith('SAY:')) {
+        $b64 = $line.Substring(4)
+        $bytes = [Convert]::FromBase64String($b64)
+        $txt = [System.Text.Encoding]::UTF8.GetString($bytes)
+        if ($txt) { $null = $s.SpeakAsync($txt) }
+    }
+}
+$s.Dispose()
+"""
+
+
+def _detect_mac_voice(preferred: str = "") -> str:
+    """Select an installed macOS Chinese voice (prefers Tingting when available)."""
+    pref = (preferred or "").strip()
+    if pref:
+        return pref
+    try:
+        out = subprocess.run(
+            ["say", "-v", "?"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        ).stdout
+    except Exception:
+        return ""
+    voices: list[tuple[str, str]] = []
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r"^(.+?)\s+(zh_[A-Z]{2})\s+#", line)
+        if m:
+            name = re.sub(r"\s*\(.*?\)\s*$", "", m.group(1)).strip()
+            voices.append((name, m.group(2)))
+    for want in ("Tingting", "Meijia", "Sinji"):
+        for name, _loc in voices:
+            if name.lower() == want.lower():
+                return name
+    for name, loc in voices:
+        if loc == "zh_CN":
+            return name
+    return voices[0][0] if voices else ""
+
+
+class LocalSpeaker:
+    """Zero-dependency OS-native local TTS speaker (macOS `say` / Windows persistent SAPI worker)."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        enabled: bool = True,
+        echo_window_s: float = 1.0,
+        rate_wpm: int = 215,
+        on_log=lambda _m: None,
+    ) -> None:
+        self.cfg = cfg
+        self.enabled = enabled
+        self.echo_window_s = echo_window_s
+        self.rate_wpm = int(rate_wpm)
+        self.on_log = on_log
+
+        self._state_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._generation = 0
+        self._last_spoken_norm = ""
+        self._spoken_until = 0.0
+        self._busy = False
+        self._closed = False
+        self._mac_voice: str = ""
+        self._active_proc: subprocess.Popen | None = None
+        self._win_proc: subprocess.Popen[str] | None = None
+
+        self._queue: queue.Queue[tuple[int, str] | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+
+        if self.enabled:
+            if sys.platform == "darwin":
+                self._mac_voice = _detect_mac_voice(cfg.tts_voice)
+                self._thread = threading.Thread(target=self._run_mac_worker, name="fastdive-local-tts", daemon=True)
+                self._thread.start()
+            elif sys.platform == "win32":
+                self._ensure_win_proc()
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return _NORM_RE.sub("", (text or "").lower())
+
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _kill_mac_proc(self) -> None:
+        with self._proc_lock:
+            proc = self._active_proc
+            self._active_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.15)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _ensure_win_proc(self) -> subprocess.Popen[str] | None:
+        if self._closed or sys.platform != "win32":
+            return None
+        with self._proc_lock:
+            if self._win_proc is not None and self._win_proc.poll() is None:
+                return self._win_proc
+            try:
+                import os
+
+                env = dict(os.environ)
+                if self.cfg.tts_voice:
+                    env["FASTDIVE_LOCAL_VOICE"] = self.cfg.tts_voice
+                encoded = base64.b64encode(_WIN_TTS_SCRIPT.encode("utf-16-le")).decode("ascii")
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                self._win_proc = subprocess.Popen(
+                    ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1,
+                    env=env,
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                self.on_log(f"[TTS:warn] Windows 本地语音初始化失败: {exc}")
+                self._win_proc = None
+            return self._win_proc
+
+    def _send_win_cmd(self, line: str) -> None:
+        proc = self._ensure_win_proc()
+        if proc is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+        except OSError:
+            with self._proc_lock:
+                self._win_proc = None
+
+    def speak(self, text: str) -> None:
+        if not self.enabled or self._closed:
+            return
+        msg = clean_speech_text(text)
+        if not msg:
+            return
+        with self._state_lock:
+            self._generation += 1
+            gen = self._generation
+            self._last_spoken_norm = self._norm(msg)
+            est_sec = max(0.6, len(msg) / 5.5)
+            self._spoken_until = time.monotonic() + est_sec + self.echo_window_s
+            self._busy = True
+        if sys.platform == "darwin":
+            self._drain_queue()
+            self._kill_mac_proc()
+            self._queue.put((gen, msg))
+        elif sys.platform == "win32":
+            b64 = base64.b64encode(msg.encode("utf-8")).decode("ascii")
+            self._send_win_cmd("STOP")
+            self._send_win_cmd(f"SAY:{b64}")
+
+    def speak_long(self, text: str, *, append: bool = False) -> None:
+        """Read a longer explanation/summary aloud in smooth sentence chunks via OS-native TTS."""
+        if not self.enabled or self._closed:
+            return
+        chunks = split_speech_chunks(text, max_chars=90)
+        if not chunks:
+            return
+        with self._state_lock:
+            if not append:
+                self._generation += 1
+            gen = self._generation
+            joined = "".join(chunks)
+            self._last_spoken_norm = self._norm(joined[-60:])
+            est_sec = max(0.8, len(joined) / 5.2)
+            self._spoken_until = max(self._spoken_until, time.monotonic() + est_sec + self.echo_window_s)
+            self._busy = True
+        if sys.platform == "darwin":
+            if not append:
+                self._drain_queue()
+                self._kill_mac_proc()
+            for chunk in chunks:
+                self._queue.put((gen, chunk))
+        elif sys.platform == "win32":
+            if not append:
+                self._send_win_cmd("STOP")
+            for chunk in chunks:
+                b64 = base64.b64encode(chunk.encode("utf-8")).decode("ascii")
+                self._send_win_cmd(f"SAY:{b64}")
+
+    def stop(self) -> None:
+        with self._state_lock:
+            self._generation += 1
+            self._busy = False
+        if sys.platform == "darwin":
+            self._drain_queue()
+            self._kill_mac_proc()
+        elif sys.platform == "win32":
+            self._send_win_cmd("STOP")
+
+    def is_echo(self, transcript: str) -> bool:
+        """Return True if transcript looks like speaker loopback from recent local TTS."""
+        q = self._norm(transcript)
+        if not q or len(q) < 2:
+            return False
+        with self._state_lock:
+            ref = self._last_spoken_norm
+            until = self._spoken_until
+            busy = self._busy
+        if not ref:
+            return False
+        if not busy and time.monotonic() > until:
+            return False
+        if q in ref or ref in q:
+            return True
+        common = sum(1 for ch in set(q) if ch in ref)
+        return (common / max(1, len(set(q)))) >= 0.72 and len(q) <= len(ref) + 4
+
+    def wait_idle(self, timeout_s: float = 8.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            with self._state_lock:
+                busy = self._busy
+                until = self._spoken_until
+            if sys.platform == "win32":
+                if time.monotonic() >= until:
+                    return
+            elif not busy and self._queue.empty():
+                return
+            time.sleep(0.05)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.stop()
+        if sys.platform == "darwin":
+            self._queue.put(None)
+            if self._thread is not None:
+                self._thread.join(timeout=1.5)
+                self._thread = None
+            self._kill_mac_proc()
+        elif sys.platform == "win32":
+            with self._proc_lock:
+                proc = self._win_proc
+                self._win_proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.write("QUIT\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def _run_mac_worker(self) -> None:
+        while not self._closed:
+            item = self._queue.get()
+            if item is None:
+                break
+            gen, text = item
+            with self._state_lock:
+                if gen != self._generation:
+                    continue
+            cmd = ["say"]
+            if self._mac_voice:
+                cmd.extend(["-v", self._mac_voice])
+            cmd.extend(["-r", str(self.rate_wpm), "--", text])
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                with self._proc_lock:
+                    self._active_proc = proc
+                proc.wait()
+            except Exception as exc:
+                if not self._closed:
+                    self.on_log(f"[TTS:warn] 本地语音播报失败: {exc}")
+            finally:
+                with self._proc_lock:
+                    if self._active_proc is not None and self._active_proc.poll() is not None:
+                        self._active_proc = None
+                with self._state_lock:
+                    if gen == self._generation and self._queue.empty():
+                        self._busy = False
+                        self._spoken_until = max(self._spoken_until, time.monotonic() + self.echo_window_s)
+
+
+def make_speaker(
+    cfg: Config,
+    *,
+    enabled: bool = True,
+    on_log=lambda _m: None,
+    usage_tracker: UsageTracker | None = None,
+) -> Speaker:
+    """Create the configured TTS speaker (defaults to OS-native LocalSpeaker; optional CloudSpeaker)."""
+    if not enabled:
+        return NullSpeaker()
+    if (cfg.tts_backend or "local").strip().lower() == "cloud":
+        return CloudSpeaker(cfg, enabled=True, on_log=on_log, usage_tracker=usage_tracker)
+    return LocalSpeaker(cfg, enabled=True, on_log=on_log)

@@ -61,6 +61,85 @@ def changed_percent(a: bytes | None, b: bytes, pixel_tol: int = 12) -> float:
         return changed * 100.0 / len(b)
 
 
+def changed_region_box(
+    a: bytes | None,
+    b: bytes,
+    *,
+    click_xy: tuple[int, int] | None = None,
+    pixel_tol: int = 14,
+    min_box_area: float = 0.02,
+    max_box_area: float = 0.45,
+    min_fill_ratio: float = 0.25,
+    max_click_dist: int = 160,
+    pad: int = 35,
+) -> tuple[int, int, int, int] | None:
+    """Return padded normalized (x0, y0, x1, y1) if a click opened a compact local popup/dropdown/menu.
+
+    Runs in <0.5ms on 96x60 grayscale thumbs; returns None for full-page navigations, tiny single-cell
+    changes (handled by Micro-Change Auto-Zoom), or scattered noise.
+    """
+    tw, th = THUMB_SIZE
+    expected = tw * th
+    if a is None or len(a) != expected or len(b) != expected:
+        return None
+    try:
+        import numpy as np
+
+        arr_a = np.frombuffer(a, dtype=np.uint8).reshape((th, tw)).astype(np.int16)
+        arr_b = np.frombuffer(b, dtype=np.uint8).reshape((th, tw)).astype(np.int16)
+        mask = np.abs(arr_a - arr_b) > pixel_tol
+        if not mask.any():
+            return None
+        # Strip isolated 1px flicker (blinking cursor / clock tick) by requiring >=1 changed 4-neighbor
+        nbr = np.zeros_like(mask, dtype=np.uint8)
+        nbr[1:, :] += mask[:-1, :]
+        nbr[:-1, :] += mask[1:, :]
+        nbr[:, 1:] += mask[:, :-1]
+        nbr[:, :-1] += mask[:, 1:]
+        clean = mask & (nbr >= 1)
+        ys, xs = np.nonzero(clean)
+        if xs.size < 16:
+            return None
+
+        x0 = int(xs.min() * 1000 // tw)
+        x1 = min(1000, int((xs.max() + 1) * 1000 // tw))
+        y0 = int(ys.min() * 1000 // th)
+        y1 = min(1000, int((ys.max() + 1) * 1000 // th))
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 90 or bh < 90:
+            return None
+        box_area = (bw * bh) / 1_000_000.0
+        if not (min_box_area <= box_area <= max_box_area):
+            return None
+        changed_frac = float(clean.mean())
+        if (changed_frac / max(1e-6, box_area)) < min_fill_ratio:
+            return None
+
+        if click_xy is not None:
+            cx, cy = int(click_xy[0]), int(click_xy[1])
+            dx = max(0, x0 - cx, cx - x1)
+            dy = max(0, y0 - cy, cy - y1)
+            if dx > max_click_dist or dy > max_click_dist:
+                return None
+
+        px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
+        px1, py1 = min(1000, x1 + pad), min(1000, y1 + pad)
+        # Keep minimum span >= 260 so narrow menus aren't over-stretched
+        if (px1 - px0) < 260:
+            mid = (px0 + px1) // 2
+            px0 = max(0, min(740, mid - 130))
+            px1 = px0 + 260
+        if (py1 - py0) < 260:
+            mid = (py0 + py1) // 2
+            py0 = max(0, min(740, mid - 130))
+            py1 = py0 + 260
+        if ((px1 - px0) * (py1 - py0)) / 1_000_000.0 > 0.56:
+            return None
+        return (px0, py0, px1, py1)
+    except ImportError:
+        return None
+
+
 class ScreenSource(Protocol):
     def grab_thumb(self) -> bytes: ...
     def grab(self, marker: tuple[int, int] | None = None) -> CapturedFrame: ...
@@ -413,10 +492,10 @@ class MssScreen:
                 (max(1, round(cw * scale)), max(1, round(ch * scale))),
                 interpolation=interp,
             )
-            span = max(x1 - x0, y1 - y0)
-            step = 25 if span <= 420 else 50
+            # Draw standard image-local 0..1000 ruler so VLM grounding stays 100% aligned with its
+            # native 0..1000 coordinate head; actuator projects local coords back via frame.roi.
             if self.show_grid:
-                self._overlay_ruler_cv2(zoomed, x0, y0, x1, y1, step_norm=step)
+                self._overlay_ruler_cv2(zoomed, 0, 0, 1000, 1000, step_norm=100)
             self._overlay_marker_cv2(zoomed, marker, x0, y0, x1, y1)
             jpeg = self._encode_cv2(zoomed)
             out_w, out_h = zoomed.shape[1], zoomed.shape[0]
@@ -491,6 +570,229 @@ class MssScreen:
             min(1000, x1 + pad_x),
             min(1000, y1 + pad_bottom),
         )
+
+    def privacy_shield_reason(self, extra_keywords: tuple[str, ...] = ()) -> str | None:
+        """Return matched privacy label if the foreground window is sensitive (password/banking/private)."""
+        app_name, window_title = _frontmost_window_identity()
+        return match_privacy_shield(app_name, window_title, extra_keywords=extra_keywords)
+
+
+_PRIVACY_APP_EXACT: dict[str, str] = {
+    "passwords": "密码",
+    "密码": "密码",
+    "keychain access": "钥匙串访问",
+    "钥匙串访问": "钥匙串访问",
+    "securityagent": "系统密码验证",
+    "coreautha": "系统身份验证",
+    "coreauthui": "系统身份验证",
+    "credentialuibroker": "系统凭据验证",
+    "consent": "UAC 权限确认",
+}
+
+_PRIVACY_APP_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("1password", "1Password"),
+    ("bitwarden", "Bitwarden"),
+    ("keepass", "KeePass"),
+    ("lastpass", "LastPass"),
+    ("dashlane", "Dashlane"),
+    ("enpass", "Enpass"),
+    ("roboform", "RoboForm"),
+    ("nordpass", "NordPass"),
+    ("proton pass", "Proton Pass"),
+    ("keychain", "钥匙串"),
+    ("钥匙串", "钥匙串"),
+    ("credential manager", "凭据管理器"),
+    ("凭据管理器", "凭据管理器"),
+    ("metamask", "MetaMask"),
+    ("ledger live", "Ledger Live"),
+    ("trezor", "Trezor"),
+    ("exodus", "Exodus"),
+    ("electrum", "Electrum"),
+    ("authy", "Authy"),
+)
+
+_PRIVACY_TITLE_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("无痕", "无痕窗口"),
+    ("隐私浏览", "隐私浏览"),
+    ("私密浏览", "私密浏览"),
+    ("隐身", "隐身窗口"),
+    ("incognito", "无痕窗口"),
+    ("inprivate", "隐私窗口"),
+    ("private browsing", "隐私浏览"),
+    ("网银", "网上银行"),
+    ("网上银行", "网上银行"),
+    ("手机银行", "手机银行"),
+    ("支付宝收银台", "支付收银台"),
+    ("收银台", "支付收银台"),
+    ("付款码", "付款页面"),
+    ("确认支付", "支付页面"),
+    ("安全支付", "支付页面"),
+    ("输入密码", "密码输入"),
+    ("修改密码", "密码设置"),
+    ("重置密码", "密码重置"),
+    ("密钥管理", "密钥管理"),
+    ("online banking", "网银页面"),
+    ("internet banking", "网银页面"),
+    ("credit card", "银行卡支付"),
+    ("1password", "1Password"),
+    ("bitwarden", "Bitwarden"),
+    ("keepass", "KeePass"),
+    ("keychain", "钥匙串"),
+    ("钥匙串", "钥匙串"),
+)
+
+_MAC_IGNORED_OWNERS: frozenset[str] = frozenset({
+    "",
+    "window server",
+    "dock",
+    "control center",
+    "notification center",
+    "systemuiserver",
+    "spotlight",
+    "python",
+    "python3",
+})
+
+
+def match_privacy_shield(
+    app_name: str,
+    window_title: str,
+    extra_keywords: tuple[str, ...] = (),
+) -> str | None:
+    """Return a concise privacy reason if app_name or window_title matches a sensitive window."""
+    app_raw = (app_name or "").strip()
+    title_raw = (window_title or "").strip()
+    app_low = app_raw.lower()
+    title_low = title_raw.lower()
+    if app_low.endswith(".exe"):
+        app_low = app_low[:-4]
+
+    if app_low in _PRIVACY_APP_EXACT:
+        return _PRIVACY_APP_EXACT[app_low]
+    for kw, label in _PRIVACY_APP_KEYWORDS:
+        if kw in app_low:
+            return label
+    for kw, label in _PRIVACY_TITLE_KEYWORDS:
+        if kw in title_low:
+            return label
+    for raw_kw in extra_keywords:
+        kw = raw_kw.strip().lower()
+        if kw and (kw in app_low or kw in title_low):
+            return raw_kw.strip()
+    return None
+
+
+def _frontmost_window_identity() -> tuple[str, str]:
+    """Return live (app_name, window_title) of the active foreground window (zero subprocess, pure ctypes)."""
+    if sys.platform == "darwin":
+        try:
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+            cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+            cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            cf.CFNumberGetValue.restype = ctypes.c_bool
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+            k_owner = cf.CFStringCreateWithCString(None, b"kCGWindowOwnerName", 0x08000100)
+            k_name = cf.CFStringCreateWithCString(None, b"kCGWindowName", 0x08000100)
+            k_layer = cf.CFStringCreateWithCString(None, b"kCGWindowLayer", 0x08000100)
+            k_pid = cf.CFStringCreateWithCString(None, b"kCGWindowOwnerPID", 0x08000100)
+            arr = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
+            buf = ctypes.create_string_buffer(512)
+            try:
+                n = cf.CFArrayGetCount(arr) if arr else 0
+                front_pid = 0
+                front_owner = ""
+                front_title = ""
+                for i in range(n):
+                    d = cf.CFArrayGetValueAtIndex(arr, i)
+                    vl = cf.CFDictionaryGetValue(d, k_layer)
+                    vo = cf.CFDictionaryGetValue(d, k_owner)
+                    if not vl or not vo:
+                        continue
+                    wlayer = ctypes.c_int(0)
+                    cf.CFNumberGetValue(vl, 3, ctypes.byref(wlayer))
+                    owner = buf.value.decode("utf-8", "ignore") if cf.CFStringGetCString(vo, buf, 512, 0x08000100) else ""
+                    owner_low = owner.strip().lower()
+                    # Immediately catch macOS system password / TouchID overlay prompts (layer > 0)
+                    if wlayer.value > 0 and owner_low in ("securityagent", "coreautha", "coreauthui"):
+                        vn = cf.CFDictionaryGetValue(d, k_name)
+                        title = buf.value.decode("utf-8", "ignore") if (vn and cf.CFStringGetCString(vn, buf, 512, 0x08000100)) else ""
+                        return owner, title
+                    if wlayer.value != 0 or owner_low in _MAC_IGNORED_OWNERS:
+                        continue
+                    vp = cf.CFDictionaryGetValue(d, k_pid)
+                    wpid = ctypes.c_int(0)
+                    if vp:
+                        cf.CFNumberGetValue(vp, 3, ctypes.byref(wpid))
+                    vn = cf.CFDictionaryGetValue(d, k_name)
+                    title = buf.value.decode("utf-8", "ignore") if (vn and cf.CFStringGetCString(vn, buf, 512, 0x08000100)) else ""
+                    if front_pid == 0:
+                        front_pid = wpid.value
+                        front_owner = owner
+                        front_title = title
+                        if front_title:
+                            break
+                    elif wpid.value == front_pid:
+                        if title:
+                            front_title = title
+                            break
+                    else:
+                        break
+                return front_owner, front_title
+            finally:
+                if arr:
+                    cf.CFRelease(arr)
+                cf.CFRelease(k_owner)
+                cf.CFRelease(k_name)
+                cf.CFRelease(k_layer)
+                cf.CFRelease(k_pid)
+        except Exception:
+            return "", ""
+    elif sys.platform == "win32":
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return "", ""
+            tlen = user32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if tlen > 0:
+                tbuf = ctypes.create_unicode_buffer(tlen + 1)
+                user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+                title = tbuf.value
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            app_name = ""
+            if pid.value:
+                hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if hproc:
+                    try:
+                        pbuf = ctypes.create_unicode_buffer(512)
+                        plen = wintypes.DWORD(512)
+                        if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(plen)):
+                            full = pbuf.value
+                            app_name = full.rsplit("\\", 1)[-1]
+                    finally:
+                        kernel32.CloseHandle(hproc)
+            return app_name, title
+        except Exception:
+            return "", ""
+    return "", ""
 
 
 def _cursor_position() -> tuple[float, float] | None:

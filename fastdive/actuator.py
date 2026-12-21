@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import math
 import os
 import subprocess
 import sys
@@ -35,13 +36,35 @@ class Actuator(Protocol):
     async def execute(self, action: Action, frame: CapturedFrame | None) -> ExecOutcome: ...
     def user_took_over(self) -> bool: ...
     def reset_takeover(self) -> None: ...
+    def arm_takeover_baseline(self) -> None: ...
+
+
+def resolve_norm(x_norm: int, y_norm: int, frame: CapturedFrame | None) -> tuple[int, int]:
+    """Project image-local 0..1000 coordinates into full-monitor global 0..1000 coordinates.
+
+    When `frame.roi` is set (Auto-Zoom / z / WindowZoom), the VLM outputs standard 0..1000
+    coordinates relative to the cropped image; this projects them back to global 0..1000.
+    """
+    if frame is None or frame.roi is None:
+        return int(x_norm), int(y_norm)
+    rx0, ry0, rx1, ry1 = frame.roi
+    gx = rx0 + round((x_norm / 1000.0) * (rx1 - rx0))
+    gy = ry0 + round((y_norm / 1000.0) * (ry1 - ry0))
+    return max(0, min(1000, int(gx))), max(0, min(1000, int(gy)))
 
 
 def norm_to_screen(x_norm: int, y_norm: int, frame: CapturedFrame | None) -> tuple[int, int]:
     if frame is None:
         return x_norm, y_norm
-    px = frame.monitor_left + round(x_norm * max(1, frame.monitor_width - 1) / 1000.0)
-    py = frame.monitor_top + round(y_norm * max(1, frame.monitor_height - 1) / 1000.0)
+    if frame.roi is not None:
+        rx0, ry0, rx1, ry1 = frame.roi
+        gx_f = rx0 + (x_norm / 1000.0) * (rx1 - rx0)
+        gy_f = ry0 + (y_norm / 1000.0) * (ry1 - ry0)
+    else:
+        gx_f = float(x_norm)
+        gy_f = float(y_norm)
+    px = frame.monitor_left + round(gx_f * max(1, frame.monitor_width - 1) / 1000.0)
+    py = frame.monitor_top + round(gy_f * max(1, frame.monitor_height - 1) / 1000.0)
     return int(px), int(py)
 
 
@@ -66,6 +89,9 @@ class DryRunActuator:
 
     def reset_takeover(self) -> None:
         self._takeover = False
+
+    def arm_takeover_baseline(self) -> None:
+        pass
 
     def capture_focus(self) -> int | None:
         return None
@@ -153,7 +179,7 @@ class WindowsActuator:
         "settings": ("ms-settings:", ("设置", "settings")),
     }
 
-    def __init__(self, takeover_px: int = 36) -> None:
+    def __init__(self, takeover_px: int = 90) -> None:
         from ctypes import wintypes
 
         self._wintypes = wintypes
@@ -167,9 +193,10 @@ class WindowsActuator:
             except Exception:
                 pass
 
-        self._takeover_px = takeover_px
+        self._takeover_px = max(20, int(takeover_px))
         self._last_agent_pos: tuple[int, int] | None = None
         self._last_move_at: float = 0.0
+        self._injecting_pointer: bool = False
         self._takeover = False
 
         class MOUSEINPUT(ctypes.Structure):
@@ -219,13 +246,20 @@ class WindowsActuator:
     def user_took_over(self) -> bool:
         if self._takeover:
             return True
-        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.20:
+        if self._injecting_pointer:
+            return False
+        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.14:
             cx, cy = self._cursor_pos()
             ax, ay = self._last_agent_pos
-            if abs(cx - ax) > self._takeover_px or abs(cy - ay) > self._takeover_px:
+            if math.hypot(cx - ax, cy - ay) > self._takeover_px:
                 self._takeover = True
                 return True
         return False
+
+    def arm_takeover_baseline(self) -> None:
+        if self._last_agent_pos is None and not self._injecting_pointer:
+            self._last_agent_pos = self._cursor_pos()
+            self._last_move_at = time.monotonic()
 
     def reset_takeover(self) -> None:
         self._takeover = False
@@ -260,12 +294,16 @@ class WindowsActuator:
         return ax, ay
 
     def _move_to(self, x: int, y: int) -> None:
-        ax, ay = self._abs_coords(x, y)
-        # MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
-        self._send([self._mouse(0x0001 | 0x8000 | 0x4000, ax, ay)])
-        time.sleep(0.012)
-        self._last_agent_pos = self._cursor_pos()
-        self._last_move_at = time.monotonic()
+        self._injecting_pointer = True
+        try:
+            ax, ay = self._abs_coords(x, y)
+            # MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+            self._send([self._mouse(0x0001 | 0x8000 | 0x4000, ax, ay)])
+            time.sleep(0.012)
+            self._last_agent_pos = self._cursor_pos()
+            self._last_move_at = time.monotonic()
+        finally:
+            self._injecting_pointer = False
 
     def _focus_existing_window(self, keywords: tuple[str, ...]) -> bool:
         """Bring an existing visible top-level window matching keywords to foreground."""
@@ -384,10 +422,17 @@ class WindowsActuator:
                 x1, y1 = norm_to_screen(args["x1"], args["y1"], frame)
                 x2, y2 = norm_to_screen(args["x2"], args["y2"], frame)
                 self._move_to(x1, y1)
-                self._send([self._mouse(0x0002)])
-                time.sleep(0.03)
-                self._move_to(x2, y2)
-                self._send([self._mouse(0x0004)])
+                time.sleep(0.02)
+                self._send([self._mouse(0x0002)])  # LEFTDOWN
+                time.sleep(0.045)
+                steps = 10
+                for i in range(1, steps + 1):
+                    frac = i / steps
+                    ix = round(x1 + (x2 - x1) * frac)
+                    iy = round(y1 + (y2 - y1) * frac)
+                    self._move_to(ix, iy)
+                time.sleep(0.035)
+                self._send([self._mouse(0x0004)])  # LEFTUP
             elif op == "s":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
                 self._move_to(px, py)
@@ -503,7 +548,7 @@ class MacOSActuator:
         "vscode": "Visual Studio Code",
     }
 
-    def __init__(self, takeover_px: int = 36) -> None:
+    def __init__(self, takeover_px: int = 90) -> None:
         class CGPoint(ctypes.Structure):
             _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
 
@@ -543,9 +588,10 @@ class MacOSActuator:
         self._asvc = asvc
         self._cf = cf
         self._natural_scroll = self._detect_natural_scroll()
-        self._takeover_px = takeover_px
+        self._takeover_px = max(20, int(takeover_px))
         self._last_agent_pos: tuple[float, float] | None = None
         self._last_move_at: float = 0.0
+        self._injecting_pointer: bool = False
         self._takeover = False
 
     @staticmethod
@@ -577,13 +623,20 @@ class MacOSActuator:
     def user_took_over(self) -> bool:
         if self._takeover:
             return True
-        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.20:
+        if self._injecting_pointer:
+            return False
+        if self._last_agent_pos is not None and (time.monotonic() - self._last_move_at) > 0.14:
             cx, cy = self._cursor_pos()
             ax, ay = self._last_agent_pos
-            if abs(cx - ax) > self._takeover_px or abs(cy - ay) > self._takeover_px:
+            if math.hypot(cx - ax, cy - ay) > self._takeover_px:
                 self._takeover = True
                 return True
         return False
+
+    def arm_takeover_baseline(self) -> None:
+        if self._last_agent_pos is None and not self._injecting_pointer:
+            self._last_agent_pos = self._cursor_pos()
+            self._last_move_at = time.monotonic()
 
     def reset_takeover(self) -> None:
         self._takeover = False
@@ -601,15 +654,22 @@ class MacOSActuator:
             self._cf.CFRelease(ev)
 
     def _mouse_event(self, ev_type: int, x: float, y: float, button: int = 0, click_state: int = 0) -> None:
-        ev = self._asvc.CGEventCreateMouseEvent(None, ev_type, self._CGPoint(x, y), button)
-        if click_state:
-            # kCGMouseEventClickState = 1
-            self._asvc.CGEventSetIntegerValueField(ev, 1, click_state)
-        self._post(ev)
-        if ev_type in (5, 6):  # MouseMoved / LeftMouseDragged
-            time.sleep(0.015)
-            self._last_agent_pos = self._cursor_pos()
-            self._last_move_at = time.monotonic()
+        is_move = ev_type in (5, 6)  # MouseMoved / LeftMouseDragged
+        if is_move:
+            self._injecting_pointer = True
+        try:
+            ev = self._asvc.CGEventCreateMouseEvent(None, ev_type, self._CGPoint(x, y), button)
+            if click_state:
+                # kCGMouseEventClickState = 1
+                self._asvc.CGEventSetIntegerValueField(ev, 1, click_state)
+            self._post(ev)
+            if is_move:
+                time.sleep(0.015)
+                self._last_agent_pos = self._cursor_pos()
+                self._last_move_at = time.monotonic()
+        finally:
+            if is_move:
+                self._injecting_pointer = False
 
     def _run_sync(self, action: Action, frame: CapturedFrame | None) -> ExecOutcome:
         if self.user_took_over():
@@ -644,12 +704,18 @@ class MacOSActuator:
             elif op == "d":
                 x1, y1 = norm_to_screen(args["x1"], args["y1"], frame)
                 x2, y2 = norm_to_screen(args["x2"], args["y2"], frame)
-                self._mouse_event(5, float(x1), float(y1))
-                self._mouse_event(1, float(x1), float(y1), 0, 1)
-                time.sleep(0.03)
-                self._mouse_event(6, float(x2), float(y2), 0)  # LeftMouseDragged = 6
+                self._mouse_event(5, float(x1), float(y1))  # MouseMoved
                 time.sleep(0.02)
-                self._mouse_event(2, float(x2), float(y2), 0, 1)
+                self._mouse_event(1, float(x1), float(y1), 0, 1)  # LeftMouseDown
+                time.sleep(0.045)
+                steps = 10
+                for i in range(1, steps + 1):
+                    frac = i / steps
+                    ix = x1 + (x2 - x1) * frac
+                    iy = y1 + (y2 - y1) * frac
+                    self._mouse_event(6, float(ix), float(iy), 0)  # LeftMouseDragged (~15ms/step)
+                time.sleep(0.035)
+                self._mouse_event(2, float(x2), float(y2), 0, 1)  # LeftMouseUp
             elif op == "s":
                 px, py = norm_to_screen(args["x"], args["y"], frame)
                 pt = self._CGPoint(float(px), float(py))
@@ -804,11 +870,11 @@ class MacOSActuator:
         return await asyncio.to_thread(self._run_sync, action, frame)
 
 
-def make_actuator(dry_run: bool = False) -> Actuator:
+def make_actuator(dry_run: bool = False, *, takeover_px: int = 90) -> Actuator:
     if dry_run:
         return DryRunActuator()
     if sys.platform == "win32":
-        return WindowsActuator()
+        return WindowsActuator(takeover_px=takeover_px)
     if sys.platform == "darwin":
-        return MacOSActuator()
+        return MacOSActuator(takeover_px=takeover_px)
     return DryRunActuator()

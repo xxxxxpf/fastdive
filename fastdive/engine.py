@@ -12,13 +12,14 @@ Design principles:
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
-from .actuator import Actuator, ExecOutcome, norm_to_screen
+from .actuator import Actuator, ExecOutcome, norm_to_screen, resolve_norm
 from .config import Config
 from .dsl import (
     DANGEROUS_TEXT_RE,
@@ -30,7 +31,7 @@ from .dsl import (
     validate_write_path,
 )
 from .llm import LLMCoProcessor, StreamingLLMClient, needs_screen_context, pop_paste_chunk, strip_code_fences
-from .screen import CapturedFrame, ChangeGate, ScreenSource, changed_percent
+from .screen import CapturedFrame, ChangeGate, ScreenSource, changed_percent, changed_region_box
 from .speaker import NullSpeaker, Speaker
 from .usage import UsageTracker
 from .wire import AUDIO_CHUNK_BYTES, RealtimeWire, WireError, open_wire
@@ -55,11 +56,11 @@ c 540 390
 confirm k {_DELETE_CONFIRM_KEY} "确认删除该文件？"
 confirm c 820 760 "确认发送邮件？"
 
-严格用极简行式 DSL 输出动作，不要任何解释、Markdown 或思考文字。画面已叠加 0..1000 刻度网格；若画面有红色十字准星，代表上一步实际点击落点（可据此立刻纠偏）：
-c X Y           左键点击（全局 0..1000 坐标）
+严格用极简行式 DSL 输出动作，不要任何解释、Markdown 或思考文字。画面已叠加 0..1000 刻度网格（局部放大图也直接按当前画面的 0..1000 坐标输出，引擎自动换算）；若画面有红色十字准星，代表上一步实际点击落点（可据此立刻纠偏）：
+c X Y           左键点击（当前画面 0..1000 坐标）
 dc X Y          双击
 rc X Y          右键点击
-z X Y           将 (X,Y) 周围放大 3 倍查看细节与 25 格细刻度（Excel 单元格/密集小按钮必用！）
+z X Y           将 (X,Y) 周围放大 3 倍查看细节（Excel 单元格/密集小按钮必用！）
 scr N           多显示器时切换当前操作屏幕（如 scr 1、scr 2、scr next、scr left、scr right）
 m X Y           移动鼠标
 d X1 Y1 X2 Y2   拖拽
@@ -234,6 +235,13 @@ class _RepeatGuard:
             if b1[0] == b3[0] and b2[0] == b4[0] and b1[0] != b2[0]:
                 self._blocked_keys = {b1[1], b2[1]}
                 return "警告：检测到 A↔B 来回死循环，已禁止再重复这两个操作，请立刻换其他方法或快捷键（如保存框用 cmd+shift+g 输路径）"
+
+        # Detect 3-cycle loop: A -> B -> C -> A -> B -> C
+        if len(self._recent_batches) >= 6:
+            b1, b2, b3, b4, b5, b6 = self._recent_batches[-6:]
+            if b1[0] == b4[0] and b2[0] == b5[0] and b3[0] == b6[0] and len({b1[0], b2[0], b3[0]}) >= 2:
+                self._blocked_keys = {b1[1], b2[1], b3[1]}
+                return "警告：检测到 3 步循环重复，已禁止再重复这组操作，请立刻换其他方法或快捷键"
         return None
 
 
@@ -250,6 +258,7 @@ class FastDiveEngine:
         on_log: Callable[[str], None] = lambda _: None,
         on_status: Callable[[str, str], None] = lambda _s, _d: None,
         on_before_pointer: Callable[[int, int], bool] | None = None,
+        on_click_visual: Callable[[int, int], None] | None = None,
         wire_factory: WireFactory = _default_wire_factory,
         llm: LLMCoProcessor | None = None,
         usage_tracker: UsageTracker | None = None,
@@ -261,6 +270,7 @@ class FastDiveEngine:
         self.on_log = on_log
         self.on_status = on_status
         self.on_before_pointer = on_before_pointer
+        self.on_click_visual = on_click_visual
         self.wire_factory = wire_factory
         self._usage = usage_tracker
         self._llm: LLMCoProcessor = (
@@ -280,9 +290,21 @@ class FastDiveEngine:
         self._pending_confirm: _PendingConfirm | None = None
         self._confirm_decision: str | None = None
         self._confirm_ev = asyncio.Event()
+        self._confirm_timeout_s: float | None = None
+        self._confirm_halo_xy: tuple[int, int] | None = None
+        self._ptt_enabled: bool = bool(cfg.ptt_enabled)
+        self._privacy_shield_enabled: bool = bool(cfg.privacy_shield_enabled)
+        self._privacy_keywords: tuple[str, ...] = tuple(cfg.privacy_keywords)
+        self._mouse_takeover_enabled: bool = bool(cfg.mouse_takeover_enabled)
+        self._confirm_enabled: bool = bool(cfg.confirm_enabled)
+        self._auto_follow_monitor: bool = bool(cfg.auto_follow_monitor)
         self._ptt_active: bool = False
         self._ptt_press_ev = asyncio.Event()
         self._ptt_release_ev = asyncio.Event()
+        self._privacy_reason: str | None = None
+        self._sleeping: bool = False
+        self._sleep_req = asyncio.Event()
+        self._wake_ev = asyncio.Event()
 
     @property
     def is_muted(self) -> bool:
@@ -293,25 +315,117 @@ class FastDiveEngine:
         return self._paused
 
     @property
+    def is_privacy_paused(self) -> bool:
+        return self._privacy_reason is not None
+
+    @property
+    def is_sleeping(self) -> bool:
+        return self._sleeping
+
+    @property
     def has_pending_confirm(self) -> bool:
         return self._pending_confirm is not None
 
+    @property
+    def confirm_visuals(self) -> tuple[float | None, tuple[int, int] | None]:
+        return self._confirm_timeout_s, self._confirm_halo_xy
+
+    def sleep_now(self, reason: str = "手动休眠") -> None:
+        """Disconnect cloud WebSocket and enter zero-cost standby sleep until woken."""
+        if self._sleeping:
+            return
+        self._clear_confirm()
+        self._llm.cancel_active()
+        self.speaker.stop()
+        self._sleep_req.set()
+        self._interrupt_req.set()
+        self.on_log(f"[Sleep] {reason}，正在断开云端连接进入低功耗休眠")
+
+    def wake(self) -> None:
+        """Wake immediately from idle/manual sleep and reconnect cloud session."""
+        if not self._sleeping and not self._sleep_req.is_set():
+            return
+        self._sleep_req.clear()
+        self._wake_ev.set()
+
+    def toggle_sleep(self) -> bool:
+        if self._sleeping or self._sleep_req.is_set():
+            self.wake()
+            return False
+        self.sleep_now("控制台手动休眠")
+        return True
+
+    def set_runtime_option(self, key: str, value: object) -> str:
+        """Apply live toggle/setting changes from the HUD right-click Control Center."""
+        if key == "ptt":
+            self._ptt_enabled = bool(value)
+            self._ptt_active = False
+            self._ptt_press_ev.clear()
+            self._ptt_release_ev.clear()
+            if not self._sleeping:
+                self._restore_idle_status()
+            return f"按键说话={'开' if self._ptt_enabled else '关'}"
+        if key == "privacy_shield":
+            self._privacy_shield_enabled = bool(value)
+            if not self._privacy_shield_enabled and self._privacy_reason is not None:
+                self._privacy_reason = None
+                if not self._sleeping:
+                    self._restore_idle_status()
+            return f"隐私护盾={'开' if self._privacy_shield_enabled else '关'}"
+        if key == "privacy_keywords":
+            if isinstance(value, (list, tuple)):
+                raw_list = [str(k).strip() for k in value if str(k).strip()]
+            else:
+                raw_list = [k.strip() for k in re.split(r"[,，;；]+", str(value or "")) if k.strip()]
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for k in raw_list:
+                if k.lower() not in seen:
+                    seen.add(k.lower())
+                    deduped.append(k)
+            self._privacy_keywords = tuple(deduped)
+            return f"自定义隐私避让词={', '.join(deduped) if deduped else '（已清空）'}"
+        if key == "mouse_takeover":
+            self._mouse_takeover_enabled = bool(value)
+            return f"抢鼠标让权={'开' if self._mouse_takeover_enabled else '关'}"
+        if key == "confirm_enabled":
+            self._confirm_enabled = bool(value)
+            return f"高危物理确认={'开' if self._confirm_enabled else '关'}"
+        if key == "monitor_mode":
+            mode = str(value or "auto").strip().lower()
+            if mode == "auto":
+                self._auto_follow_monitor = True
+                return "多屏模式=自动跟随"
+            if mode.isdigit():
+                self._auto_follow_monitor = False
+                sw_fn = getattr(self.screen, "switch_monitor", None)
+                if callable(sw_fn):
+                    _idx, _tot, note = sw_fn(int(mode))
+                    self._force_fullscreen_once = True
+                    return note
+                return f"锁定 {mode} 号屏"
+        return f"{key}={value}"
+
     def set_ptt_active(self, active: bool) -> None:
         """Toggle Push-to-Talk microphone gate (key-down starts capture, key-up submits utterance)."""
-        if not self.cfg.ptt_enabled or self._ptt_active == active:
+        if not self._ptt_enabled:
+            return
+        if active and self._sleeping:
+            self.wake()
+        if self._ptt_active == active:
             return
         self._ptt_active = active
         if active:
             self.speaker.stop()
             self._ptt_release_ev.clear()
             self._ptt_press_ev.set()
-            if not self._paused and not self._muted:
+            if not self._paused and not self._muted and not self._sleeping:
                 self.on_status("listening", "松开按键发送...")
             self.on_log("[PTT] 按住收音中...")
         else:
             self._ptt_press_ev.clear()
             self._ptt_release_ev.set()
-            if not self._paused and not self._muted:
+            if not self._paused and not self._muted and not self._sleeping:
                 self.on_status("thinking", "提交语音中...")
             self.on_log("[PTT] 已松开，提交语音")
 
@@ -335,20 +449,38 @@ class FastDiveEngine:
         self._pending_confirm = None
         self._confirm_decision = None
         self._confirm_ev.clear()
+        self._confirm_timeout_s = None
+        self._confirm_halo_xy = None
 
     def _restore_idle_status(self) -> None:
-        if self._paused:
+        if self._sleeping:
+            self.on_status("sleeping", "点 ▶ 或按热键唤醒")
+        elif self._privacy_reason is not None:
+            self.on_status("privacy", f"已暂停截屏 ({self._privacy_reason})")
+        elif self._paused:
             self.on_status("paused", "人工接手 · 已静音" if self._muted else "人工接手 · 点 ▶ 继续")
         elif self._muted:
             self.on_status("muted", "已静音")
-        elif self.cfg.ptt_enabled:
+        elif self._ptt_enabled:
             key_hint = "右Option" if sys.platform == "darwin" else "右Alt"
             self.on_status("standby", f"按住{key_hint}说话")
         else:
             self.on_status("listening", "随时待命")
 
+    async def _check_privacy_shield(self) -> str | None:
+        if not self._privacy_shield_enabled:
+            return None
+        fn = getattr(self.screen, "privacy_shield_reason", None)
+        if not callable(fn):
+            return None
+        try:
+            res = await asyncio.to_thread(fn, self._privacy_keywords)
+            return str(res) if res else None
+        except Exception:
+            return None
+
     async def _follow_active_monitor(self) -> None:
-        if not self.cfg.auto_follow_monitor:
+        if not self._auto_follow_monitor:
             return
         fn = getattr(self.screen, "follow_active_monitor", None)
         if not callable(fn):
@@ -365,8 +497,11 @@ class FastDiveEngine:
         self.speaker.stop()
         self._llm.cancel_active()
         self._cancel.set()
+        self._wake_ev.set()
 
     def set_muted(self, muted: bool) -> None:
+        if self._sleeping and not muted:
+            self.wake()
         self._muted = muted
         if muted:
             self.speaker.stop()
@@ -378,11 +513,14 @@ class FastDiveEngine:
         else:
             if self._paused:
                 self.on_status("paused", "人工接手 · 点 ▶ 继续")
-            else:
-                self.on_status("listening", "随时待命")
+            elif not self._sleeping:
+                self._restore_idle_status()
             self.on_log("[Voice] 麦克风已恢复聆听")
 
     def toggle_mute(self) -> bool:
+        if self._sleeping:
+            self.wake()
+            return self._muted
         self.set_muted(not self._muted)
         return self._muted
 
@@ -415,6 +553,9 @@ class FastDiveEngine:
         self.on_log("[Voice] 已恢复 AI 接管，正在同步最新画面并继续聆听")
 
     def toggle_pause(self) -> bool:
+        if self._sleeping:
+            self.wake()
+            return False
         if self._paused:
             self.resume()
         else:
@@ -432,7 +573,7 @@ class FastDiveEngine:
 
     def _enforce_confirm_gate(self, act: Action) -> Action:
         """Auto-wrap deterministic destructive shortcuts or overwriting existing files."""
-        if not self.cfg.confirm_enabled or act.op == "confirm":
+        if not self._confirm_enabled or act.op == "confirm":
             return act
         if act.op == "flush":
             raw_path = (act.args.get("path") or "").strip()
@@ -460,20 +601,27 @@ class FastDiveEngine:
         prompt = (act.args.get("text") or f"确认执行 {inner.summary()}？").strip()
         cap_focus = getattr(self.actuator, "capture_focus", None)
         focus_token = await asyncio.to_thread(cap_focus) if callable(cap_focus) else None
+        halo_xy: tuple[int, int] | None = None
         if inner.op in ("c", "dc", "rc") and "x" in inner.args and "y" in inner.args:
             hover = Action("m", {"x": inner.args["x"], "y": inner.args["y"]}, f"m {inner.args['x']} {inner.args['y']}")
             await self.actuator.execute(hover, frame)
+            halo_xy = norm_to_screen(inner.args["x"], inner.args["y"], frame)
+        elif inner.op == "d" and "x1" in inner.args and "y1" in inner.args:
+            halo_xy = norm_to_screen(inner.args["x1"], inner.args["y1"], frame)
+        timeout_s = max(3.0, self.cfg.confirm_timeout_s)
         pending = _PendingConfirm(
             action=inner,
             prompt=prompt,
             frame=frame,
             baseline_thumb=frame.thumb,
-            expires_at=time.monotonic() + max(3.0, self.cfg.confirm_timeout_s),
+            expires_at=time.monotonic() + timeout_s,
             focus_token=focus_token,
         )
         self._pending_confirm = pending
         self._confirm_decision = None
         self._confirm_ev.clear()
+        self._confirm_timeout_s = timeout_s
+        self._confirm_halo_xy = halo_xy
         self.on_log(f"[Confirm] 挂起不可逆动作: {inner.summary()} | {prompt}")
         self.on_status("confirm", prompt)
         self.speaker.speak(prompt)
@@ -786,9 +934,9 @@ class FastDiveEngine:
             return ExecOutcome(ok=False, note=loop_err)
 
         if act.op == "z":
-            zx, zy = int(act.args["x"]), int(act.args["y"])
+            zx, zy = resolve_norm(int(act.args["x"]), int(act.args["y"]), frame)
             self._pending_zoom = (zx, zy)
-            return ExecOutcome(ok=True, note=f"已放大 ({zx},{zy}) 区域 3 倍，请直接按图中全局 0..1000 细刻度点击")
+            return ExecOutcome(ok=True, note=f"已放大 ({zx},{zy}) 区域 3 倍，请直接按当前放大画面的 0..1000 坐标点击，引擎自动换算")
 
         if act.op == "scr":
             sw_fn = getattr(self.screen, "switch_monitor", None)
@@ -802,18 +950,24 @@ class FastDiveEngine:
             return ExecOutcome(ok=True, note=note)
 
         if act.op in ("c", "dc", "rc") and "x" in act.args and "y" in act.args:
-            self._last_click = (int(act.args["x"]), int(act.args["y"]))
+            self._last_click = resolve_norm(int(act.args["x"]), int(act.args["y"]), frame)
         elif act.op == "o":
             self._last_click = None
             self._just_auto_zoomed = False
 
         # If pointer lands inside the floating HUD pill, temporarily make the HUD click-through
-        if self.on_before_pointer is not None and act.op in ("c", "dc", "rc", "d", "s"):
+        pointer_xy: tuple[int, int] | None = None
+        if act.op in ("c", "dc", "rc", "d", "s"):
             x_key, y_key = ("x1", "y1") if act.op == "d" else ("x", "y")
             if x_key in act.args and y_key in act.args:
-                px, py = norm_to_screen(act.args[x_key], act.args[y_key], frame)
-                if self.on_before_pointer(px, py):
+                pointer_xy = norm_to_screen(act.args[x_key], act.args[y_key], frame)
+                if self.on_before_pointer is not None and self.on_before_pointer(pointer_xy[0], pointer_xy[1]):
                     await asyncio.sleep(0.045)
+        if self.on_click_visual is not None and pointer_xy is not None and act.op in ("c", "dc", "rc", "d"):
+            try:
+                self.on_click_visual(pointer_xy[0], pointer_xy[1])
+            except Exception:
+                pass
 
         return await self.actuator.execute(act, frame)
 
@@ -885,8 +1039,8 @@ class FastDiveEngine:
                 x0, y0, x1, y1 = frame.roi
                 self.on_log(f"[WindowZoom] 活跃窗口高清裁剪 ({x0},{y0})-({x1},{y1})")
                 note = (
-                    f"[窗口高清] 已自动裁剪当前活跃窗口 ({x0},{y0})-({x1},{y1}) 至 1024px 高清视图"
-                    "（图中刻度为全局 0..1000 坐标，请直接按刻度点击）"
+                    f"[窗口高清] 已自动裁剪当前活跃窗口至 1024px 高清视图"
+                    "（直接按当前画面的 0..1000 坐标点击，引擎自动换算）"
                 )
                 return frame, True, settle_ms, note
             zoom_xy = self._should_auto_zoom(actions, True, delta_pct)
@@ -899,13 +1053,43 @@ class FastDiveEngine:
                 zoom_ms = (time.perf_counter() - t_zoom) * 1000.0
                 self.on_log(
                     f"[AutoZoom] 点击 ({zx},{zy}) 仅产生微弱变化({delta_pct:.2f}%)，"
-                    f"已自动切换 3x 细刻度局部放大图 ({zoom_ms:.0f}ms)"
+                    f"已自动切换 3x 局部放大图 ({zoom_ms:.0f}ms)"
                 )
                 note = (
-                    f"[Auto-Zoom] 点击 ({zx},{zy}) 仅产生微弱局部变化({delta_pct:.2f}%)，已自动提供 3 倍细刻度放大图"
-                    "（红十字为实际落点；请核对左侧行号/名称框或控件是否准确，若偏行请按细刻度立刻修正）"
+                    f"[Auto-Zoom] 上步点击仅产生微弱局部变化({delta_pct:.2f}%)，已自动提供 3 倍局部放大图"
+                    "（红十字为实际落点；请直接按当前放大图的 0..1000 坐标修正点击，引擎自动换算）"
                 )
                 return frame, True, settle_ms + zoom_ms, note
+
+            # Delta-Box Auto-Zoom: if a pure click opened a compact dropdown/context menu/gallery
+            # near the click point (2%..45% area), crop & upscale it to 1024px HD automatically!
+            if (
+                self.cfg.auto_zoom_on_miss
+                and not self._just_auto_zoomed
+                and base_thumb
+                and actions
+                and any(a.op in ("c", "dc", "rc") for a in actions)
+                and all(a.op in ("c", "dc", "rc", "m", "w") for a in actions)
+                and callable(getattr(self.screen, "grab_region", None))
+            ):
+                pop_box = changed_region_box(base_thumb, frame.thumb, click_xy=self._last_click)
+                if pop_box is not None:
+                    self._just_auto_zoomed = True
+                    t_pop = time.perf_counter()
+                    frame = await asyncio.to_thread(self.screen.grab_region, *pop_box, self._last_click)
+                    self.gate.last_pushed_thumb = frame.thumb
+                    pop_ms = (time.perf_counter() - t_pop) * 1000.0
+                    px0, py0, px1, py1 = pop_box
+                    self.on_log(
+                        f"[PopupZoom] 检测到局部弹出面板 ({px0},{py0})-({px1},{py1})，"
+                        f"已自动高清放大 ({pop_ms:.0f}ms)"
+                    )
+                    note = (
+                        "[弹出面板高清] 检测到点击后弹出局部菜单/面板，已自动裁切放大至 1024px 高清视图"
+                        "（直接按当前画面的 0..1000 坐标精准点击目标图标/选项，引擎自动换算）"
+                    )
+                    return frame, True, settle_ms + pop_ms, note
+
             self._just_auto_zoomed = False
             return frame, True, settle_ms, None
 
@@ -917,10 +1101,10 @@ class FastDiveEngine:
             frame = await asyncio.to_thread(self.screen.grab_zoom, zx, zy, self._last_click)
             self.gate.last_pushed_thumb = frame.thumb
             zoom_ms = (time.perf_counter() - t_zoom) * 1000.0
-            self.on_log(f"[AutoZoom] 点击 ({zx},{zy}) 后画面无变化，已自动切换 3x 细刻度局部放大图 ({zoom_ms:.0f}ms)")
+            self.on_log(f"[AutoZoom] 点击 ({zx},{zy}) 后画面无变化，已自动切换 3x 局部放大图 ({zoom_ms:.0f}ms)")
             note = (
-                f"[Auto-Zoom] 点击 ({zx},{zy}) 后画面无变化，已自动提供该区域 3 倍细刻度放大图"
-                "（红十字为上次实际落点，请直接按图中全局 0..1000 细刻度修正点击）"
+                f"[Auto-Zoom] 上步点击后画面无变化，已自动提供 3 倍局部放大图"
+                "（红十字为上次实际落点；请直接按当前放大图的 0..1000 坐标精准点击，引擎自动换算）"
             )
             return frame, False, settle_ms + zoom_ms, note
 
@@ -960,8 +1144,16 @@ class FastDiveEngine:
         self._ptt_active = False
         self._ptt_press_ev.clear()
         self._ptt_release_ev.clear()
+        self._sleeping = False
+        self._sleep_req.clear()
+        self._wake_ev.clear()
+        self._privacy_reason = await self._check_privacy_shield()
         await self._follow_active_monitor()
-        latest_frame: CapturedFrame = await asyncio.to_thread(self.screen.grab)
+        latest_frame: CapturedFrame | None = (
+            None if self._privacy_reason is not None else await asyncio.to_thread(self.screen.grab)
+        )
+        if self._privacy_reason is not None:
+            self.on_log(f"[Privacy] 启动时检测到敏感窗口 ({self._privacy_reason})，已暂停截屏等待离开")
 
         # Keep microphone stream alive across silent Handoff / transient 1007 reconnects.
         audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
@@ -1027,9 +1219,13 @@ class FastDiveEngine:
                 instructions = self._build_instructions(handoff_memory)
                 audio_started = asyncio.Event()
                 handoff_requested = asyncio.Event()
+                sleep_requested = asyncio.Event()
                 user_speaking = False
                 committing_turn = False
                 turn_active = False
+                last_activity_at = time.monotonic()
+                last_image_pushed_at = 0.0
+                consecutive_ignores = 0
 
                 active_cm: AbstractAsyncContextManager[RealtimeWire] | None = None
                 try:
@@ -1061,25 +1257,67 @@ class FastDiveEngine:
                             self.on_log("[Voice] 已无感切入全新会话，继续聆听")
                         self._restore_idle_status()
 
+                        continuation_ref: list[asyncio.Task[None] | None] = [None]
+
+                        async def _sync_privacy_shield(push_on_leave: bool = True) -> bool:
+                            """Check foreground window sensitivity; auto-pause on enter and auto-resume on leave."""
+                            nonlocal latest_frame, turn_active
+                            reason = await self._check_privacy_shield()
+                            if reason is not None:
+                                prev = self._privacy_reason
+                                self._privacy_reason = reason
+                                if prev != reason:
+                                    self._clear_confirm()
+                                    self._llm.cancel_active()
+                                    self.speaker.stop()
+                                    cont = continuation_ref[0]
+                                    if cont is not None and not cont.done():
+                                        cont.cancel()
+                                    if turn_active:
+                                        turn_active = False
+                                        await self._safe_cancel(wire)
+                                    self.on_status("privacy", f"已暂停截屏 ({reason})")
+                                    self.on_log(f"[Privacy] 检测到敏感窗口 ({reason})，已自动暂停截屏与 AI 操控")
+                                return True
+                            if self._privacy_reason is not None:
+                                self._privacy_reason = None
+                                self.actuator.reset_takeover()
+                                self._repeat_guard.reset()
+                                self._last_click = None
+                                self._pending_zoom = None
+                                self._just_auto_zoomed = False
+                                self.on_log("[Privacy] 已离开敏感窗口，自动恢复截屏与聆听")
+                                self._restore_idle_status()
+                                if push_on_leave and not self._paused:
+                                    await self._follow_active_monitor()
+                                    latest_frame = await asyncio.to_thread(self.screen.grab)
+                                    self.gate.should_push(latest_frame, force=True)
+                                    await wire.append_image(latest_frame.jpeg)
+                            return False
+
                         async def audio_pump() -> None:
-                            nonlocal latest_frame
+                            nonlocal latest_frame, last_activity_at
                             ptt_silence_chunks = max(16, int((self.cfg.vad_silence_ms + 180) // 20))
                             silence_20ms = bytes(AUDIO_CHUNK_BYTES)
-                            while not self._cancel.is_set() and not handoff_requested.is_set():
+                            while not self._cancel.is_set() and not handoff_requested.is_set() and not sleep_requested.is_set():
                                 chunk = await audio_queue.get()
                                 if chunk is None:
                                     return
-                                if self._muted or self._paused:
+                                if self._muted or self._paused or self._privacy_reason is not None:
                                     continue
-                                if self.cfg.ptt_enabled:
+                                if self._ptt_enabled:
                                     if self._ptt_press_ev.is_set():
                                         self._ptt_press_ev.clear()
+                                        last_activity_at = time.monotonic()
+                                        if await _sync_privacy_shield(push_on_leave=False):
+                                            continue
                                         await self._follow_active_monitor()
                                         latest_frame = await asyncio.to_thread(self.screen.grab)
                                         self.gate.should_push(latest_frame, force=True)
                                         await wire.append_image(latest_frame.jpeg)
                                     if self._ptt_release_ev.is_set():
                                         self._ptt_release_ev.clear()
+                                        last_activity_at = time.monotonic()
                                         for _ in range(ptt_silence_chunks):
                                             if self._ptt_active or self._cancel.is_set():
                                                 break
@@ -1091,30 +1329,43 @@ class FastDiveEngine:
                                 audio_started.set()
 
                         async def screen_pump() -> None:
-                            nonlocal latest_frame, standby_task, after_heal, reconnect_attempts
+                            nonlocal latest_frame, standby_task, after_heal, reconnect_attempts, last_activity_at, last_image_pushed_at
                             # Push only 1 initial frame on normal connect; after an abnormal reconnect,
                             # skip pushing the cached frame (which may have triggered a content filter)
                             # and wait for the next speech_started / PTT press / resume to capture fresh.
-                            if not self.cfg.ptt_enabled:
+                            if not self._ptt_enabled and self._privacy_reason is None:
                                 await audio_started.wait()
                             if after_heal:
                                 after_heal = False
-                            else:
+                            elif not await _sync_privacy_shield(push_on_leave=False):
+                                if latest_frame is None:
+                                    await self._follow_active_monitor()
+                                    latest_frame = await asyncio.to_thread(self.screen.grab)
                                 self.gate.should_push(latest_frame, force=True)
                                 await wire.append_image(latest_frame.jpeg)
-                            while not self._cancel.is_set() and not handoff_requested.is_set():
+                                last_image_pushed_at = time.monotonic()
+                            privacy_tick = 0
+                            while not self._cancel.is_set() and not handoff_requested.is_set() and not sleep_requested.is_set():
                                 await asyncio.sleep(0.15)
+                                privacy_tick += 1
+                                if privacy_tick % 2 == 0:
+                                    await _sync_privacy_shield(push_on_leave=True)
                                 if reconnect_attempts > 0 and (time.monotonic() - session_opened_at) >= 10.0:
                                     reconnect_attempts = 0
+                                if self._sleep_req.is_set():
+                                    sleep_requested.set()
+                                    return
                                 if self._interrupt_req.is_set():
                                     self._interrupt_req.clear()
                                     await self._safe_cancel(wire)
                                 if self._resume_req.is_set():
                                     self._resume_req.clear()
-                                    await self._follow_active_monitor()
-                                    latest_frame = await asyncio.to_thread(self.screen.grab)
-                                    self.gate.should_push(latest_frame, force=True)
-                                    await wire.append_image(latest_frame.jpeg)
+                                    last_activity_at = time.monotonic()
+                                    if not await _sync_privacy_shield(push_on_leave=False):
+                                        await self._follow_active_monitor()
+                                        latest_frame = await asyncio.to_thread(self.screen.grab)
+                                        self.gate.should_push(latest_frame, force=True)
+                                        await wire.append_image(latest_frame.jpeg)
                                 # Pre-warm standby WebSocket before Handoff threshold for 0ms cutover
                                 near_limit = (
                                     (self.cfg.handoff_after_images >= 6 and wire.images_sent >= self.cfg.handoff_after_images - 4)
@@ -1128,22 +1379,75 @@ class FastDiveEngine:
                                     or committing_turn
                                     or turn_active
                                     or self._paused
+                                    or self._privacy_reason is not None
                                     or self._pending_confirm is not None
                                     or self._llm.has_running_job()
                                 ):
                                     continue
+                                if (
+                                    self.cfg.idle_sleep_seconds > 0
+                                    and (time.monotonic() - last_activity_at) >= self.cfg.idle_sleep_seconds
+                                ):
+                                    self.on_log(
+                                        f"[Sleep] 连续 {self.cfg.idle_sleep_seconds:.0f}s 无指令，自动断开云端连接进入低功耗休眠（零费用）"
+                                    )
+                                    sleep_requested.set()
+                                    return
                                 if wire.needs_handoff:
                                     handoff_requested.set()
                                     return
 
+                        async def takeover_watcher() -> None:
+                            """Continuously watch for user grabbing the mouse while AI is active and auto-yield."""
+                            nonlocal turn_active
+                            active_since = 0.0
+                            armed = False
+                            arm_fn = getattr(self.actuator, "arm_takeover_baseline", None)
+                            while not self._cancel.is_set() and not handoff_requested.is_set() and not sleep_requested.is_set():
+                                await asyncio.sleep(0.05)
+                                if not self._mouse_takeover_enabled:
+                                    continue
+                                ai_busy = (
+                                    (turn_active or committing_turn or self._llm.has_running_job())
+                                    and not self._paused
+                                    and not user_speaking
+                                    and self._pending_confirm is None
+                                    and self._privacy_reason is None
+                                )
+                                if not ai_busy:
+                                    active_since = 0.0
+                                    armed = False
+                                    continue
+                                now_m = time.monotonic()
+                                if active_since == 0.0:
+                                    active_since = now_m
+                                    armed = False
+                                    continue
+                                # Short 180ms grace after turn start so user's post-speech mouse coasting doesn't false-trigger
+                                if not armed and (now_m - active_since) >= 0.18:
+                                    if callable(arm_fn):
+                                        arm_fn()
+                                    armed = True
+                                if self.actuator.user_took_over():
+                                    cont = continuation_ref[0]
+                                    if cont is not None and not cont.done():
+                                        cont.cancel()
+                                    turn_active = False
+                                    self.pause_for_takeover("抢鼠标自动让权")
+                                    self.speaker.speak("已让出控制权")
+                                    await self._safe_cancel(wire)
+                                    active_since = 0.0
+                                    armed = False
+
                         async def receiver_loop() -> None:
-                            nonlocal latest_frame, user_speaking, committing_turn, turn_active, reconnect_attempts
+                            nonlocal latest_frame, user_speaking, committing_turn, turn_active, reconnect_attempts, last_activity_at, last_image_pushed_at, consecutive_ignores
                             parser: StreamDSLParser | None = None
                             turn_executed: list[str] = []
                             turn_actions: list[Action] = []
                             turn_any_ok = False
                             turn_raw: list[str] = []
                             turn_terminal = False
+                            turn_was_ignore = False
                             turn_pending_flush: Action | None = None
                             turn_pending_read: Action | None = None
                             current_task_actions: list[Action] = []
@@ -1151,6 +1455,7 @@ class FastDiveEngine:
                             turn_started = 0.0
                             turn_ttft = 0.0
                             voice_step_epoch = 0
+                            consecutive_failed_turns = 0
 
                             async def continue_after_action(
                                 epoch: int,
@@ -1209,7 +1514,8 @@ class FastDiveEngine:
                                     self.on_log(f"[Act] {pending_flush.summary()} -> {flush_out.note}")
                                     if flush_out.takeover:
                                         if not self._paused:
-                                            self.pause_for_takeover("鼠标接管")
+                                            self.pause_for_takeover("抢鼠标自动让权")
+                                            self.speaker.speak("已让出控制权")
                                         turn_active = False
                                         return
                                     flush_tag = f"{pending_flush.summary()}({'ok: ' + flush_out.note if flush_out.ok else flush_out.note})"
@@ -1228,6 +1534,10 @@ class FastDiveEngine:
                                         turn_active = False
                                         return
 
+                                if await _sync_privacy_shield(push_on_leave=False):
+                                    turn_active = False
+                                    return
+
                                 fresh, changed, settle_ms, auto_zoom_note = await self._capture_post_action(
                                     actions, base_thumb, skip_settle=skip_settle
                                 )
@@ -1235,13 +1545,15 @@ class FastDiveEngine:
                                     self._cancel.is_set()
                                     or handoff_requested.is_set()
                                     or self._paused
+                                    or self._privacy_reason is not None
                                     or self._interrupt_req.is_set()
                                     or user_speaking
                                     or epoch != voice_step_epoch
                                     or self.actuator.user_took_over()
                                 ):
                                     if self.actuator.user_took_over() and not self._paused:
-                                        self.pause_for_takeover("鼠标接管")
+                                        self.pause_for_takeover("抢鼠标自动让权")
+                                        self.speaker.speak("已让出控制权")
                                     turn_active = False
                                     return
                                 latest_frame = fresh
@@ -1274,6 +1586,7 @@ class FastDiveEngine:
                                     if batch_warn:
                                         msg_text += f" | {batch_warn}"
                                     await wire.commit_and_request(fresh.jpeg, msg_text)
+                                    last_image_pushed_at = time.monotonic()
                                 finally:
                                     committing_turn = False
 
@@ -1363,6 +1676,7 @@ class FastDiveEngine:
 
                                         turn_active = True
                                         continuation = asyncio.create_task(_run_confirmed_flush())
+                                        continuation_ref[0] = continuation
                                         continue
 
                                     # Approved! Run TOCTOU check + local execution (~20ms) and sync result to cloud.
@@ -1390,6 +1704,7 @@ class FastDiveEngine:
                                             actions=[pending.action],
                                         )
                                     )
+                                    continuation_ref[0] = continuation
 
                             watcher_task = asyncio.create_task(confirm_watcher())
                             try:
@@ -1410,8 +1725,11 @@ class FastDiveEngine:
                                         continue
                                     if kind == "input_audio_buffer.speech_started":
                                         user_speaking = True
+                                        last_activity_at = time.monotonic()
                                         if self._pending_confirm is not None:
                                             # Voice mode confirm gate is strictly physical (HUD ✓/✗ or Ctrl+Shift+Y/X)
+                                            continue
+                                        if await _sync_privacy_shield(push_on_leave=False):
                                             continue
                                         self.speaker.stop()
                                         self._llm.cancel_active()
@@ -1430,23 +1748,38 @@ class FastDiveEngine:
                                         self._last_click = None
                                         self._pending_zoom = None
                                         self._just_auto_zoomed = False
+                                        consecutive_failed_turns = 0
                                         await self._follow_active_monitor()
-                                        latest_frame = await asyncio.to_thread(self.screen.grab)
-                                        self.gate.should_push(latest_frame, force=True)
-                                        await wire.append_image(latest_frame.jpeg)
+                                        fresh_pre = await asyncio.to_thread(self.screen.grab)
+                                        latest_frame = fresh_pre
+                                        # Skip re-uploading an identical static frame within 6s (saves vision tokens on noise/follow-ups!)
+                                        need_img = (
+                                            last_image_pushed_at == 0.0
+                                            or (time.monotonic() - last_image_pushed_at) >= 6.0
+                                            or self.gate.should_push(fresh_pre, force=False)
+                                        )
+                                        if need_img:
+                                            self.gate.should_push(fresh_pre, force=True)
+                                            await wire.append_image(fresh_pre.jpeg)
+                                            last_image_pushed_at = time.monotonic()
                                         parser = None
                                         turn_executed.clear()
                                         turn_actions.clear()
                                         turn_any_ok = False
                                         turn_raw.clear()
                                         turn_terminal = False
+                                        turn_was_ignore = False
                                         turn_pending_flush = None
                                         turn_pending_read = None
-                                        self.on_log("[Voice] 检测到说话，已打断并预热最新画面")
+                                        self.on_log(
+                                            "[Voice] 检测到说话，已打断并预热最新画面"
+                                            if need_img
+                                            else "[Voice] 检测到说话，画面静止复用上帧（省流）"
+                                        )
                                     elif kind == "input_audio_buffer.speech_stopped":
                                         user_speaking = False
                                         turn_started = time.perf_counter()
-                                        if self._pending_confirm is None:
+                                        if self._pending_confirm is None and self._privacy_reason is None:
                                             self.on_status("thinking", "思考中")
                                     elif kind == "conversation.item.input_audio_transcription.completed":
                                         # Optional --transcript debug subtitle only: never intercepts or races Omni!
@@ -1461,17 +1794,22 @@ class FastDiveEngine:
                                                     f"[Guard] 检测到用户否定上次结果，已封禁重复失败入口: {blocked_summary}"
                                                 )
                                     elif kind == "response.created":
-                                        if self._pending_confirm is not None:
+                                        last_activity_at = time.monotonic()
+                                        if self._pending_confirm is not None or self._privacy_reason is not None or self._paused:
                                             await self._safe_cancel(wire)
                                             parser = None
                                             turn_active = False
                                             continue
+                                        if latest_frame is None:
+                                            await self._follow_active_monitor()
+                                            latest_frame = await asyncio.to_thread(self.screen.grab)
                                         parser = StreamDSLParser(max_actions=self.cfg.max_batch_actions)
                                         turn_executed.clear()
                                         turn_actions.clear()
                                         turn_any_ok = False
                                         turn_raw.clear()
                                         turn_terminal = False
+                                        turn_was_ignore = False
                                         turn_pending_flush = None
                                         turn_pending_read = None
                                         turn_active = True
@@ -1479,7 +1817,12 @@ class FastDiveEngine:
                                             turn_started = time.perf_counter()
                                         turn_ttft = 0.0
                                     elif kind in ("response.text.delta", "response.output_text.delta") and parser:
-                                        if self._paused or self._interrupt_req.is_set() or self._pending_confirm is not None:
+                                        if (
+                                            self._paused
+                                            or self._privacy_reason is not None
+                                            or self._interrupt_req.is_set()
+                                            or self._pending_confirm is not None
+                                        ):
                                             self._interrupt_req.clear()
                                             await self._safe_cancel(wire)
                                             parser = None
@@ -1503,6 +1846,8 @@ class FastDiveEngine:
                                                 break
                                             if done_flag:
                                                 turn_terminal = True
+                                                if act.op == "ignore":
+                                                    turn_was_ignore = True
                                                 parser.halted = True
                                                 break
                                             elif note:
@@ -1511,6 +1856,10 @@ class FastDiveEngine:
                                                 if act_ok:
                                                     turn_any_ok = True
                                                     current_task_actions.append(act)
+                                                if not act_ok or act.op == "z":
+                                                    # Stop remaining dependent actions in this batch on failure or zoom
+                                                    parser.halted = True
+                                                    break
                                     elif kind == "response.done":
                                         reconnect_attempts = 0
                                         if self._usage is not None:
@@ -1532,6 +1881,8 @@ class FastDiveEngine:
                                                 break
                                             if done_flag:
                                                 turn_terminal = True
+                                                if act.op == "ignore":
+                                                    turn_was_ignore = True
                                                 parser.halted = True
                                                 break
                                             elif note:
@@ -1540,6 +1891,9 @@ class FastDiveEngine:
                                                 if act_ok:
                                                     turn_any_ok = True
                                                     current_task_actions.append(act)
+                                                if not act_ok or act.op == "z":
+                                                    parser.halted = True
+                                                    break
                                         if (
                                             not turn_executed
                                             and not turn_terminal
@@ -1565,6 +1919,27 @@ class FastDiveEngine:
                                             or turn_pending_flush is not None
                                             or turn_pending_read is not None
                                         ) and not turn_terminal:
+                                            all_failed_turn = (
+                                                bool(turn_actions)
+                                                and not turn_any_ok
+                                                and turn_pending_flush is None
+                                                and turn_pending_read is None
+                                            )
+                                            if all_failed_turn:
+                                                consecutive_failed_turns += 1
+                                                if consecutive_failed_turns >= 2:
+                                                    self.on_log(
+                                                        f"[Guard] 连续 {consecutive_failed_turns} 轮动作受阻/被拦截，已自动熔断停止空转"
+                                                    )
+                                                    self.speaker.speak("操作重复受阻，已暂停，请告诉我下一步")
+                                                    consecutive_failed_turns = 0
+                                                    turn_active = False
+                                                    self._repeat_guard.reset()
+                                                    if not self._paused and self._pending_confirm is None:
+                                                        self._restore_idle_status()
+                                                    continue
+                                            else:
+                                                consecutive_failed_turns = 0
                                             summary = "; ".join(turn_executed)
                                             if summary:
                                                 voice_trail.append(f"动作: {summary[:120]}")
@@ -1580,28 +1955,35 @@ class FastDiveEngine:
                                                     actions=list(turn_actions),
                                                     pending_flush=turn_pending_flush,
                                                     pending_read=turn_pending_read,
-                                                    skip_settle=(
-                                                        bool(turn_actions)
-                                                        and not turn_any_ok
-                                                        and turn_pending_flush is None
-                                                        and turn_pending_read is None
-                                                    ),
+                                                    skip_settle=all_failed_turn,
                                                 )
                                             )
+                                            continuation_ref[0] = continuation
                                             turn_pending_flush = None
                                             turn_pending_read = None
                                         else:
+                                            consecutive_failed_turns = 0
                                             turn_active = False
+                                            if turn_was_ignore:
+                                                consecutive_ignores += 1
+                                            elif turn_terminal:
+                                                consecutive_ignores = 0
                                             if turn_terminal:
                                                 self.actuator.reset_takeover()
                                                 if not self._paused and self._pending_confirm is None:
                                                     self._restore_idle_status()
+                                            ignore_bloat = consecutive_ignores >= 3 and wire.images_sent >= 6
                                             if (
-                                                wire.needs_handoff
+                                                (wire.needs_handoff or ignore_bloat)
                                                 and not user_speaking
                                                 and self._pending_confirm is None
                                                 and not self._llm.has_running_job()
                                             ):
+                                                if ignore_bloat:
+                                                    self.on_log(
+                                                        f"[CostGuard] 连续 {consecutive_ignores} 轮杂音 ignore，提前触发 0ms 会话清理以节省输入 Token"
+                                                    )
+                                                    consecutive_ignores = 0
                                                 handoff_requested.set()
                                                 return
                             finally:
@@ -1615,6 +1997,7 @@ class FastDiveEngine:
                         tasks = [
                             asyncio.create_task(audio_pump()),
                             asyncio.create_task(screen_pump()),
+                            asyncio.create_task(takeover_watcher()),
                             asyncio.create_task(receiver_loop()),
                         ]
                         try:
@@ -1626,6 +2009,30 @@ class FastDiveEngine:
                                 t.cancel()
                             await asyncio.gather(*tasks, return_exceptions=True)
 
+                        if sleep_requested.is_set() and not self._cancel.is_set():
+                            await _close_standby()
+                            self._sleep_req.clear()
+                            self._sleeping = True
+                            self._wake_ev.clear()
+                            self.on_status("sleeping", "点 ▶ 或按热键唤醒")
+                            handoff_memory = "最近对话与操作:\n" + "\n".join(voice_trail[-6:]) if voice_trail else ""
+                            # Close active WebSocket before sleeping so zero cloud connection stays open!
+                            if active_cm is not None:
+                                await active_cm.__aexit__(None, None, None)
+                                active_cm = None
+                            while not self._wake_ev.is_set() and not self._cancel.is_set() and not mic_exhausted:
+                                try:
+                                    await asyncio.wait_for(self._wake_ev.wait(), timeout=0.25)
+                                except asyncio.TimeoutError:
+                                    pass
+                            self._sleeping = False
+                            self._wake_ev.clear()
+                            if self._cancel.is_set() or mic_exhausted:
+                                break
+                            self.on_log("[Sleep] 已秒级唤醒，重新连接云端聆听")
+                            self.on_status("thinking", "正在唤醒连接...")
+                            latest_frame = None
+                            continue
                         if handoff_requested.is_set() and not self._cancel.is_set():
                             handoff_memory = "最近对话与操作:\n" + "\n".join(voice_trail[-6:])
                             self.on_log(
@@ -1685,7 +2092,7 @@ class FastDiveEngine:
         if self._paused:
             return True, "", None, False
         if act.op == "confirm":
-            if not self.cfg.confirm_enabled:
+            if not self._confirm_enabled:
                 act = act.args["action"]
             else:
                 await self._arm_confirm(act, frame)
@@ -1696,8 +2103,13 @@ class FastDiveEngine:
         self.on_status("acting", act.summary()[:32])
         outcome = await self._run_action(act, frame)
         if outcome.takeover:
-            self.pause_for_takeover("鼠标接管")
+            self.pause_for_takeover("抢鼠标自动让权")
+            self.speaker.speak("已让出控制权")
             self.on_log(f"[Act] {act.summary()} -> {outcome.note}")
             return True, "", None, False
-        self.on_log(f"[Act] {act.summary()} -> {outcome.note}")
+        roi_tag = ""
+        if frame.roi is not None and act.op in ("c", "dc", "rc", "m", "z") and "x" in act.args and "y" in act.args:
+            gx, gy = resolve_norm(int(act.args["x"]), int(act.args["y"]), frame)
+            roi_tag = f" [global {gx},{gy}]"
+        self.on_log(f"[Act] {act.summary()}{roi_tag} -> {outcome.note}")
         return False, f"{act.summary()}({'ok' if outcome.ok else outcome.note})", None, outcome.ok

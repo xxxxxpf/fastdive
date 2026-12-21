@@ -1,9 +1,10 @@
-"""Dynamic-Island style floating HUD pill (isolated subprocess) + zero-dep global hotkeys.
+"""Dynamic-Island style floating HUD pill (unified PySide6 isolated subprocess) + zero-dep global hotkeys.
 
-- True-arc Retina-smooth transparent capsule on macOS (`systemTransparent`) and Windows (`-transparentcolor`).
-- Three crisp vector icon buttons (Mute/Unmute mic, Stop/Resume takeover, Quit) — no text button boxes.
-- Never steals focus; Windows sets WDA_EXCLUDEFROMCAPTURE (0x11) so screen capture never sees the pill.
-- Global hotkeys: Ctrl+Shift+M (toggle mute) and Ctrl+Shift+X (stop/resume takeover).
+- Unified cross-platform PySide6 (Qt 6) opaque rounded pill for macOS and Windows.
+- macOS: native QNSPanel with NSWindowStyleMaskNonactivatingPanel + FullScreenAuxiliary + NSScreenSaverWindowLevel
+  so it floats over Full-Screen App Spaces, accepts first-click & smooth drag without stealing focus, and hides from screen capture.
+- Windows: WS_EX_NOACTIVATE + WS_EX_TOPMOST + WDA_EXCLUDEFROMCAPTURE (0x11) so screen capture never sees the pill.
+- Global hotkeys: Ctrl+Shift+M (toggle mute), Ctrl+Shift+X (stop/resume), Ctrl+Shift+Y (confirm), and optional PTT hold.
 """
 
 from __future__ import annotations
@@ -16,6 +17,10 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
+
+from .prefs import load_prefs, save_prefs
+from .usage import today_usage_brief
 
 _THEME = {
     "listening": {
@@ -73,6 +78,20 @@ _THEME = {
         "accent": "#818CF8",
         "glow": "#23215E",
         "label": "按键说话",
+    },
+    "privacy": {
+        "bg": "#110D1B",
+        "border": "#4C1D95",
+        "accent": "#A78BFA",
+        "glow": "#2E1065",
+        "label": "隐私保护",
+    },
+    "sleeping": {
+        "bg": "#0C1018",
+        "border": "#334155",
+        "accent": "#94A3B8",
+        "glow": "#1E293B",
+        "label": "已休眠",
     },
     "stopped": {
         "bg": "#150B0E",
@@ -221,6 +240,8 @@ class HudController:
         on_stop: Callable[[], None] = lambda: None,
         on_confirm_approve: Callable[[], None] = lambda: None,
         on_confirm_reject: Callable[[], None] = lambda: None,
+        on_toggle_sleep: Callable[[], None] = lambda: None,
+        on_setting: Callable[[str, Any], None] = lambda _k, _v: None,
         on_quit: Callable[[], None] = lambda: None,
         on_ptt_change: Callable[[bool], None] | None = None,
     ) -> None:
@@ -229,10 +250,15 @@ class HudController:
         self._on_stop = on_stop
         self._on_confirm_approve = on_confirm_approve
         self._on_confirm_reject = on_confirm_reject
+        self._on_toggle_sleep = on_toggle_sleep
+        self._on_setting = on_setting
         self._on_quit = on_quit
         self._proc: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
         self._bounds: tuple[int, int, int, int] | None = None  # (x, y, w, h) in screen coords
+        self._level_lock = threading.Lock()
+        self._last_level_sent: float = -1.0
+        self._last_level_at: float = 0.0
         self._hotkeys = (
             GlobalHotkeys(on_toggle_mute, on_stop, on_confirm_approve, on_ptt_change=on_ptt_change)
             if (enabled or on_ptt_change is not None)
@@ -278,6 +304,12 @@ class HudController:
                     self._on_confirm_approve()
                 elif cmd == "confirm_reject":
                     self._on_confirm_reject()
+                elif cmd == "toggle_sleep":
+                    self._on_toggle_sleep()
+                elif cmd == "setting":
+                    key = str(ev.get("key") or "")
+                    if key:
+                        self._on_setting(key, ev.get("value"))
                 elif cmd == "quit":
                     self._on_quit()
             except Exception:
@@ -308,17 +340,67 @@ class HudController:
         *,
         muted: bool | None = None,
         paused: bool | None = None,
+        confirm_timeout_s: float | None = None,
+        halo_xy: tuple[int, int] | None = None,
     ) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             return
-        payload: dict[str, object] = {"state": state, "detail": detail[:40]}
+        payload: dict[str, object] = {"state": state, "detail": detail[:48]}
         if muted is not None:
             payload["muted"] = bool(muted)
         if paused is not None:
             payload["paused"] = bool(paused)
+        if confirm_timeout_s is not None and confirm_timeout_s > 0:
+            payload["confirm_timeout_s"] = round(float(confirm_timeout_s), 2)
+        if halo_xy is not None:
+            payload["halo_xy"] = [int(halo_xy[0]), int(halo_xy[1])]
         try:
             proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def update_settings(self, settings: dict[str, Any]) -> None:
+        """Sync live runtime settings to the HUD right-click Control Center."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write(json.dumps({"settings": settings}, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def flash_ripple(self, px: int, py: int) -> None:
+        """Show a subtle 220ms click-through ripple at (px, py) for visual click feedback."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write(f'{{"ripple":[{int(px)},{int(py)}]}}\n')
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def update_level(self, level: float) -> None:
+        """Push real microphone energy level (0.0..1.0) to drive HUD waveform bars (~20Hz throttled)."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        clamped = 0.0 if level < 0.015 else min(1.0, float(level))
+        now = time.monotonic()
+        with self._level_lock:
+            if clamped == 0.0 and self._last_level_sent == 0.0:
+                return
+            if clamped > 0.0 and (now - self._last_level_at) < 0.045:
+                return
+            if clamped == 0.0 and (now - self._last_level_at) < 0.045 and self._last_level_sent > 0.0:
+                return
+            self._last_level_sent = clamped
+            self._last_level_at = now
+        try:
+            proc.stdin.write(f'{{"level":{clamped:.3f}}}\n')
             proc.stdin.flush()
         except OSError:
             pass
@@ -341,92 +423,64 @@ class HudController:
                     pass
 
 
-class _SmoothPill:
-    """True-arc Retina-smooth rounded pill drawn with native ovals/arcs (zero polygon jaggies)."""
-
-    def __init__(
-        self,
-        canvas,
-        x1: float,
-        y1: float,
-        x2: float,
-        y2: float,
-        r: float,
-        *,
-        fill: str,
-        outline: str,
-        width: float = 1.0,
-        tags: tuple[str, ...] = (),
-    ) -> None:
-        self.canvas = canvas
-        r = min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0)
-        d = 2.0 * r
-        self._fills = [
-            canvas.create_oval(x1, y1, x1 + d, y1 + d, fill=fill, outline="", tags=tags),
-            canvas.create_oval(x2 - d, y1, x2, y1 + d, fill=fill, outline="", tags=tags),
-            canvas.create_oval(x1, y2 - d, x1 + d, y2, fill=fill, outline="", tags=tags),
-            canvas.create_oval(x2 - d, y2 - d, x2, y2, fill=fill, outline="", tags=tags),
-            canvas.create_rectangle(x1 + r, y1, x2 - r, y2, fill=fill, outline="", tags=tags),
-            canvas.create_rectangle(x1, y1 + r, x2, y2 - r, fill=fill, outline="", tags=tags),
-        ]
-        self._strokes = [
-            canvas.create_arc(x1, y1, x1 + d, y1 + d, start=90, extent=90, style="arc", outline=outline, width=width, tags=tags),
-            canvas.create_arc(x2 - d, y1, x2, y1 + d, start=0, extent=90, style="arc", outline=outline, width=width, tags=tags),
-            canvas.create_arc(x1, y2 - d, x1 + d, y2, start=180, extent=90, style="arc", outline=outline, width=width, tags=tags),
-            canvas.create_arc(x2 - d, y2 - d, x2, y2, start=270, extent=90, style="arc", outline=outline, width=width, tags=tags),
-            canvas.create_line(x1 + r, y1, x2 - r, y1, fill=outline, width=width, tags=tags),
-            canvas.create_line(x1 + r, y2, x2 - r, y2, fill=outline, width=width, tags=tags),
-        ]
-        if y2 - y1 > d + 0.5:
-            self._strokes.extend([
-                canvas.create_line(x1, y1 + r, x1, y2 - r, fill=outline, width=width, tags=tags),
-                canvas.create_line(x2, y1 + r, x2, y2 - r, fill=outline, width=width, tags=tags),
-            ])
-
-    def recolor(self, *, fill: str, outline: str) -> None:
-        for item in self._fills:
-            self.canvas.itemconfig(item, fill=fill)
-        for item in self._strokes:
-            if self.canvas.type(item) == "arc":
-                self.canvas.itemconfig(item, outline=outline)
-            else:
-                self.canvas.itemconfig(item, fill=outline)
+def _load_objc():
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    return objc
 
 
-def _apply_os_window_flags(root, transparent_key: str) -> None:
+def _set_mac_accessory_policy() -> None:
+    """Switch macOS NSApplication to Accessory policy BEFORE showing the HUD so it joins Full-Screen Spaces cleanly."""
+    if sys.platform != "darwin":
+        return
+    try:
+        objc = _load_objc()
+        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_set_i = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+        ns_app = msg0(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        if ns_app:
+            msg_set_i(ns_app, objc.sel_registerName(b"setActivationPolicy:"), 1)
+    except Exception:
+        pass
+
+
+def _mac_ns_window(widget) -> int:
+    """Resolve the native Cocoa NSWindow/QNSPanel pointer from a Qt QWidget."""
+    objc = _load_objc()
+    msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    ns_view = int(widget.winId())
+    if not ns_view:
+        return 0
+    return int(msg0(ns_view, objc.sel_registerName(b"window")) or 0)
+
+
+def _apply_os_window_flags(widget, *, level: int = 1000, click_through: bool = False) -> None:
     if sys.platform == "win32":
         try:
-            root.wm_attributes("-transparentcolor", transparent_key)
-        except Exception:
-            pass
-        try:
-            root.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+            hwnd = int(widget.winId())
+            if not hwnd:
+                return
             # WDA_EXCLUDEFROMCAPTURE = 0x11: invisible to mss/screen capture!
             ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
-            # WS_EX_NOACTIVATE (0x08000000) | WS_EX_TOOLWINDOW (0x00000080)
+            # WS_EX_NOACTIVATE (0x08000000) | WS_EX_TOOLWINDOW (0x00000080) | WS_EX_TOPMOST (0x00000008)
             style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
-            ctypes.windll.user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080)
+            style |= 0x08000000 | 0x00000080 | 0x00000008
+            if click_through:
+                style |= 0x00000020  # WS_EX_TRANSPARENT
+            ctypes.windll.user32.SetWindowLongW(hwnd, -20, style)
+            # HWND_TOPMOST (-1), SWP_NOMOVE (0x2) | SWP_NOSIZE (0x1) | SWP_NOACTIVATE (0x10)
+            ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
         except Exception:
             pass
     elif sys.platform == "darwin":
         try:
-            root.wm_attributes("-transparent", True)
-            root.config(bg="systemTransparent")
-        except Exception:
-            pass
-        try:
-            root.update_idletasks()
-            objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-            ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
-            objc.objc_getClass.argtypes = [ctypes.c_char_p]
-            objc.objc_getClass.restype = ctypes.c_void_p
-            objc.sel_registerName.argtypes = [ctypes.c_char_p]
-            objc.sel_registerName.restype = ctypes.c_void_p
-
+            objc = _load_objc()
             msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
             msg_ul = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
             msg_set_i = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
             msg_set_u = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
             msg_set_b = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
@@ -434,71 +488,79 @@ def _apply_os_window_flags(root, transparent_key: str) -> None:
             msg_v = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
 
             ns_app = msg0(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
-            msg_set_i(ns_app, objc.sel_registerName(b"setActivationPolicy:"), 1)
+            if ns_app:
+                msg_set_i(ns_app, objc.sel_registerName(b"setActivationPolicy:"), 1)
+            win = _mac_ns_window(widget)
+            if not win:
+                return
             clear_color = msg0(objc.objc_getClass(b"NSColor"), objc.sel_registerName(b"clearColor"))
-            windows = msg0(ns_app, objc.sel_registerName(b"windows"))
-            count = msg_ul(windows, objc.sel_registerName(b"count")) if windows else 0
-            for i in range(count):
-                win = msg_idx(windows, objc.sel_registerName(b"objectAtIndex:"), i)
-                if not win:
-                    continue
-                msg_set_b(win, objc.sel_registerName(b"setOpaque:"), False)
-                msg_set_p(win, objc.sel_registerName(b"setBackgroundColor:"), clear_color)
-                msg_set_b(win, objc.sel_registerName(b"setHasShadow:"), True)
-                # NSWindowSharingNone = 0: invisible to mss/CGWindowListCreateImage so AI never clicks its own HUD!
-                msg_set_u(win, objc.sel_registerName(b"setSharingType:"), 0)
-                msg_set_i(win, objc.sel_registerName(b"setLevel:"), 25)
-                msg_set_u(win, objc.sel_registerName(b"setCollectionBehavior:"), (1 << 0) | (1 << 4) | (1 << 8))
-                msg_v(win, objc.sel_registerName(b"orderFrontRegardless"))
+            # Add NSWindowStyleMaskNonactivatingPanel (1<<7 = 0x80) to Qt's QNSPanel so macOS allows
+            # floating above native Full-Screen App Spaces AND first-click / drag without stealing focus!
+            sm = msg_ul(win, objc.sel_registerName(b"styleMask"))
+            msg_set_u(win, objc.sel_registerName(b"setStyleMask:"), sm | (1 << 7))
+            msg_set_b(win, objc.sel_registerName(b"setFloatingPanel:"), True)
+            msg_set_b(win, objc.sel_registerName(b"setOpaque:"), False)
+            msg_set_p(win, objc.sel_registerName(b"setBackgroundColor:"), clear_color)
+            msg_set_b(win, objc.sel_registerName(b"setHasShadow:"), not click_through)
+            msg_set_b(win, objc.sel_registerName(b"setHidesOnDeactivate:"), False)
+            msg_set_b(win, objc.sel_registerName(b"setCanHide:"), False)
+            if click_through:
+                msg_set_b(win, objc.sel_registerName(b"setIgnoresMouseEvents:"), True)
+            # NSWindowSharingNone = 0: invisible to mss/CGWindowListCreateImage so AI never clicks its own HUD!
+            msg_set_u(win, objc.sel_registerName(b"setSharingType:"), 0)
+            # CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+            behavior = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8)
+            msg_set_u(win, objc.sel_registerName(b"setCollectionBehavior:"), behavior)
+            # NSScreenSaverWindowLevel = 1000+: stays above normal, maximized, and Full-Screen Space apps
+            msg_set_i(win, objc.sel_registerName(b"setLevel:"), int(level))
+            msg_v(win, objc.sel_registerName(b"orderFrontRegardless"))
         except Exception:
             pass
 
 
-def _yield_mac_focus() -> None:
-    """Immediately yield macOS keyboard focus back to the previous app after a HUD click."""
-    if sys.platform != "darwin":
-        return
-    try:
-        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-        objc.objc_getClass.argtypes = [ctypes.c_char_p]
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        objc.sel_registerName.restype = ctypes.c_void_p
-        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        msg_v = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        ns_app = msg0(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
-        if ns_app:
-            msg_v(ns_app, objc.sel_registerName(b"deactivate"))
-    except Exception:
-        pass
-
-
-def _set_os_click_through(root, enabled: bool) -> None:
-    """Temporarily make the HUD pill click-through so AI pointer actions pass straight through to underlying apps."""
+def _keep_hud_on_top(widget, *, level: int = 1000) -> None:
+    """Lightweight periodic Z-order keep-alive (never steals focus, never flickers)."""
     if sys.platform == "darwin":
         try:
-            objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-            objc.objc_getClass.argtypes = [ctypes.c_char_p]
-            objc.objc_getClass.restype = ctypes.c_void_p
-            objc.sel_registerName.argtypes = [ctypes.c_char_p]
-            objc.sel_registerName.restype = ctypes.c_void_p
-            msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            msg_ul = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-            msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
-            msg_set_b = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
-            ns_app = msg0(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
-            windows = msg0(ns_app, objc.sel_registerName(b"windows")) if ns_app else None
-            count = msg_ul(windows, objc.sel_registerName(b"count")) if windows else 0
-            sel = objc.sel_registerName(b"setIgnoresMouseEvents:")
-            for i in range(count):
-                win = msg_idx(windows, objc.sel_registerName(b"objectAtIndex:"), i)
-                if win:
-                    msg_set_b(win, sel, bool(enabled))
+            objc = _load_objc()
+            win = _mac_ns_window(widget)
+            if not win:
+                return
+            msg_set_i = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+            msg_set_u = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(("objc_msgSend", objc))
+            msg_v = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+            behavior = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8)
+            msg_set_u(win, objc.sel_registerName(b"setCollectionBehavior:"), behavior)
+            msg_set_i(win, objc.sel_registerName(b"setLevel:"), int(level))
+            msg_v(win, objc.sel_registerName(b"orderFrontRegardless"))
         except Exception:
             pass
     elif sys.platform == "win32":
         try:
-            hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+            hwnd = int(widget.winId())
+            if hwnd:
+                ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        except Exception:
+            pass
+
+
+def _set_os_click_through(widget, enabled: bool) -> None:
+    """Temporarily make the HUD pill click-through so AI pointer actions pass straight through to underlying apps."""
+    if sys.platform == "darwin":
+        try:
+            objc = _load_objc()
+            win = _mac_ns_window(widget)
+            if not win:
+                return
+            msg_set_b = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
+            msg_set_b(win, objc.sel_registerName(b"setIgnoresMouseEvents:"), bool(enabled))
+        except Exception:
+            pass
+    elif sys.platform == "win32":
+        try:
+            hwnd = int(widget.winId())
+            if not hwnd:
+                return
             style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
             if enabled:
                 style |= 0x00000020  # WS_EX_TRANSPARENT
@@ -511,345 +573,33 @@ def _set_os_click_through(root, enabled: bool) -> None:
 
 def _run_hud_process() -> int:
     import queue
-    import tkinter as tk
 
-    root = tk.Tk()
-    root.overrideredirect(True)
-    root.attributes("-topmost", True)
+    from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, QTimer
+    from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
+    from PySide6.QtWidgets import (
+        QApplication,
+        QDialog,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QPushButton,
+        QVBoxLayout,
+        QWidget,
+    )
 
     is_mac = sys.platform == "darwin"
-    win_key = "#010203"
-    canvas_bg = "systemTransparent" if is_mac else win_key
-    root.configure(bg=canvas_bg)
+    app = QApplication(sys.argv[:1])
+    if is_mac:
+        _set_mac_accessory_policy()
 
     w, h = 398, 46
-    sw = root.winfo_screenwidth()
-    x = max(0, (sw - w) // 2)
-    y = 32 if is_mac else 12
-    root.geometry(f"{w}x{h}+{x}+{y}")
-
-    _apply_os_window_flags(root, win_key)
-
-    canvas = tk.Canvas(root, width=w, height=h, bg=canvas_bg, highlightthickness=0, bd=0)
-    canvas.pack(fill="both", expand=True)
-
-    font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
-    font_title = (font_family, 12 if is_mac else 10, "bold")
-    font_sub = (font_family, 11 if is_mac else 9)
-
-    pad = 3
+    pad = 3.0
     cy = h / 2.0
-    pill = _SmoothPill(
-        canvas,
-        pad,
-        pad,
-        w - pad,
-        h - pad,
-        (h - 2 * pad) / 2.0,
-        fill=_THEME["listening"]["bg"],
-        outline=_THEME["listening"]["border"],
-        width=1.2,
-    )
-
-    # Left animated status indicator
-    pulse_ring = canvas.create_oval(19, cy - 9, 37, cy + 9, outline="", width=1.5)
-    core_dot = canvas.create_oval(24, cy - 4, 32, cy + 4, fill="", outline="")
-    wave_bars = [
-        canvas.create_line(21 + i * 5, cy - 4, 21 + i * 5, cy + 4, fill=_THEME["listening"]["accent"], width=2.4, capstyle="round")
-        for i in range(3)
-    ]
-
-    # Center text block
-    title_id = canvas.create_text(46, cy, text="聆听中", fill="#F8FAFC", font=font_title, anchor="w")
-    detail_id = canvas.create_text(102, cy + 0.5, text="随时待命", fill="#64748B", font=font_sub, anchor="w")
-
-    # Subtle divider before icon group
-    canvas.create_line(270, 14, 270, h - 14, fill="#1E293B", width=1)
-
-    # === 3 Circular Vector Icon Buttons (r=13.5, spacing=36) ===
     r_btn = 13.5
-
-    # 1. Mute / Unmute Microphone Icon (cx=294) — transforms into Approve ✓ in confirm mode
-    mx = 294.0
-    mute_circle = canvas.create_oval(mx - r_btn, cy - r_btn, mx + r_btn, cy + r_btn, fill="#172030", outline="#283548", width=1, tags=("btn_mute",))
-    mic_head = canvas.create_line(mx, cy - 4.8, mx, cy - 0.8, fill="#CBD5E1", width=4.4, capstyle="round", tags=("btn_mute", "icon_mic"))
-    mic_arc = canvas.create_arc(mx - 5.2, cy - 4.2, mx + 5.2, cy + 3.6, start=180, extent=180, style="arc", outline="#CBD5E1", width=1.5, tags=("btn_mute", "icon_mic"))
-    mic_stem = canvas.create_line(mx, cy + 3.6, mx, cy + 6.4, fill="#CBD5E1", width=1.5, capstyle="round", tags=("btn_mute", "icon_mic"))
-    mic_base = canvas.create_line(mx - 2.8, cy + 6.4, mx + 2.8, cy + 6.4, fill="#CBD5E1", width=1.5, capstyle="round", tags=("btn_mute", "icon_mic"))
-    mic_slash = canvas.create_line(mx - 6.0, cy - 6.0, mx + 6.0, cy + 6.0, fill="#F87171", width=1.8, capstyle="round", state="hidden", tags=("btn_mute",))
-    confirm_ok_icon = canvas.create_line(
-        mx - 5.2, cy + 0.4, mx - 1.4, cy + 4.4, mx + 5.6, cy - 4.4,
-        fill="#34D399", width=2.2, capstyle="round", joinstyle="round", state="hidden", tags=("btn_mute", "icon_confirm_ok"),
-    )
-
-    # 2. Emergency Stop (■) / Resume Play (▶) Icon (cx=330) — transforms into Reject ✗ in confirm mode
-    px = 330.0
-    pause_circle = canvas.create_oval(px - r_btn, cy - r_btn, px + r_btn, cy + r_btn, fill="#2A1419", outline="#4E1F29", width=1, tags=("btn_stop",))
-    stop_sq = _SmoothPill(canvas, px - 4.6, cy - 4.6, px + 4.6, cy + 4.6, 1.8, fill="#FCA5A5", outline="#FCA5A5", width=0.6, tags=("btn_stop", "icon_stop"))
-    play_tri = canvas.create_polygon(
-        px - 3.2, cy - 5.4,
-        px + 5.6, cy,
-        px - 3.2, cy + 5.4,
-        fill="#34D399",
-        outline="#34D399",
-        width=1.0,
-        joinstyle="round",
-        state="hidden",
-        tags=("btn_stop", "icon_play"),
-    )
-    confirm_no_1 = canvas.create_line(px - 4.5, cy - 4.5, px + 4.5, cy + 4.5, fill="#FCA5A5", width=2.1, capstyle="round", state="hidden", tags=("btn_stop", "icon_confirm_no"))
-    confirm_no_2 = canvas.create_line(px + 4.5, cy - 4.5, px - 4.5, cy + 4.5, fill="#FCA5A5", width=2.1, capstyle="round", state="hidden", tags=("btn_stop", "icon_confirm_no"))
-
-    # 3. Quit (×) Icon (cx=366)
-    qx = 366.0
-    quit_circle = canvas.create_oval(qx - r_btn, cy - r_btn, qx + r_btn, cy + r_btn, fill="#161C27", outline="#273142", width=1, tags=("btn_quit",))
-    quit_x1 = canvas.create_line(qx - 4.4, cy - 4.4, qx + 4.4, cy + 4.4, fill="#94A3B8", width=1.7, capstyle="round", tags=("btn_quit",))
-    quit_x2 = canvas.create_line(qx + 4.4, cy - 4.4, qx - 4.4, cy + 4.4, fill="#94A3B8", width=1.7, capstyle="round", tags=("btn_quit",))
-
-    def emit(cmd: str) -> None:
-        try:
-            print(json.dumps({"cmd": cmd}), flush=True)
-        except Exception:
-            pass
-
-    cur = {
-        "state": "listening",
-        "detail": "",
-        "muted": False,
-        "paused": False,
-        "hover": "",    # "" | "mute" | "stop" | "quit"
-        "pressed": "",  # active mouse-down visual feedback
-        "phase": 0.0,
-    }
-
-    # Unified geometric hit-testing (generous r=16.5px radius, never misses on thin icon strokes)
-    _BTN_CENTERS = (("mute", mx, cy), ("stop", px, cy), ("quit", qx, cy))
-    _HIT_R2 = 16.5 * 16.5
-
-    def hit_button(ex: float, ey: float) -> str:
-        for name, bx, by in _BTN_CENTERS:
-            dx, dy = ex - bx, ey - by
-            if dx * dx + dy * dy <= _HIT_R2:
-                return name
-        return ""
-
-    def render_subtitle() -> None:
-        st = cur["state"]
-        hov = cur["hover"]
-        is_confirm = st == "confirm"
-        if hov == "mute":
-            if is_confirm:
-                sub, col = "确认执行 (Ctrl+Shift+Y)", "#6EE7B7"
-            else:
-                sub, col = ("点击恢复麦克风" if cur["muted"] else "点击静音麦克风"), "#CBD5E1"
-        elif hov == "stop":
-            if is_confirm:
-                sub, col = "取消该操作", "#FCA5A5"
-            else:
-                sub, col = ("点击继续 AI 接管" if cur["paused"] else "急停并由人工接手"), "#CBD5E1"
-        elif hov == "quit":
-            sub, col = "退出 FastDive", "#FCA5A5"
-        else:
-            label = _THEME.get(st, _THEME["listening"])["label"]
-            detail = cur["detail"]
-            sub = detail if (detail and detail != label) else "FastDive"
-            col = "#FDE68A" if is_confirm else ("#94A3B8" if detail else "#475569")
-        if len(sub) > 15:
-            sub = sub[:14] + "…"
-        canvas.itemconfig(detail_id, text=sub, fill=col)
-        bbox = canvas.bbox(title_id)
-        if bbox:
-            canvas.coords(detail_id, bbox[2] + 8, cy + 0.5)
-
-    def refresh_icons() -> None:
-        hov = cur["hover"]
-        prs = cur["pressed"]
-        is_muted = bool(cur["muted"])
-        is_paused = bool(cur["paused"])
-        is_confirm = cur["state"] == "confirm"
-
-        if is_confirm:
-            # Confirm mode: Btn 1 = Approve ✓ (emerald), Btn 2 = Reject ✗ (coral red)
-            canvas.itemconfig("icon_mic", state="hidden")
-            canvas.itemconfig(mic_slash, state="hidden")
-            canvas.itemconfig("icon_stop", state="hidden")
-            canvas.itemconfig(play_tri, state="hidden")
-
-            ok_fill = "#1F6B50" if prs == "mute" else ("#164E3B" if hov == "mute" else "#103227")
-            ok_out = "#6EE7B7" if prs == "mute" else ("#34D399" if hov == "mute" else "#1E5E47")
-            canvas.itemconfig(mute_circle, fill=ok_fill, outline=ok_out)
-            canvas.itemconfig(confirm_ok_icon, state="normal", fill="#FFFFFF" if prs == "mute" else ("#A7F3D0" if hov == "mute" else "#34D399"))
-
-            no_fill = "#7F1D2D" if prs == "stop" else ("#581C26" if hov == "stop" else "#2A1419")
-            no_out = "#F87171" if prs == "stop" else ("#991B1B" if hov == "stop" else "#4E1F29")
-            canvas.itemconfig(pause_circle, fill=no_fill, outline=no_out)
-            no_col = "#FFFFFF" if prs == "stop" else ("#FEE2E2" if hov == "stop" else "#FCA5A5")
-            canvas.itemconfig(confirm_no_1, state="normal", fill=no_col)
-            canvas.itemconfig(confirm_no_2, state="normal", fill=no_col)
-        else:
-            canvas.itemconfig(confirm_ok_icon, state="hidden")
-            canvas.itemconfig("icon_confirm_no", state="hidden")
-            canvas.itemconfig("icon_mic", state="normal")
-
-            # 1. Mic icon (tracks `muted` independently of `paused`)
-            if is_muted:
-                fill = "#475569" if prs == "mute" else ("#334155" if hov == "mute" else "#232E40")
-                out = "#94A3B8" if prs == "mute" else ("#64748B" if hov == "mute" else "#475569")
-                canvas.itemconfig(mute_circle, fill=fill, outline=out)
-                fg = "#CBD5E1" if hov == "mute" else "#94A3B8"
-                canvas.itemconfig(mic_slash, state="normal")
-            else:
-                fill = "#334155" if prs == "mute" else ("#24334A" if hov == "mute" else "#172030")
-                out = "#60A5FA" if prs == "mute" else ("#3B4E6B" if hov == "mute" else "#283548")
-                canvas.itemconfig(mute_circle, fill=fill, outline=out)
-                fg = "#F8FAFC" if hov == "mute" else "#CBD5E1"
-                canvas.itemconfig(mic_slash, state="hidden")
-            canvas.itemconfig(mic_head, fill=fg)
-            canvas.itemconfig(mic_arc, outline=fg)
-            canvas.itemconfig(mic_stem, fill=fg)
-            canvas.itemconfig(mic_base, fill=fg)
-
-            # 2. Stop / Play icon (tracks `paused` independently of `muted`)
-            if is_paused:
-                fill = "#1F6B50" if prs == "stop" else ("#164E3B" if hov == "stop" else "#103227")
-                out = "#6EE7B7" if prs == "stop" else ("#34D399" if hov == "stop" else "#1E5E47")
-                canvas.itemconfig(pause_circle, fill=fill, outline=out)
-                canvas.itemconfig("icon_stop", state="hidden")
-                canvas.itemconfig(play_tri, state="normal", fill="#A7F3D0" if prs == "stop" else ("#6EE7B7" if hov == "stop" else "#34D399"), outline="#6EE7B7" if hov == "stop" else "#34D399")
-            else:
-                fill = "#7F1D2D" if prs == "stop" else ("#581C26" if hov == "stop" else "#2A1419")
-                out = "#F87171" if prs == "stop" else ("#991B1B" if hov == "stop" else "#4E1F29")
-                canvas.itemconfig(pause_circle, fill=fill, outline=out)
-                canvas.itemconfig(play_tri, state="hidden")
-                canvas.itemconfig("icon_stop", state="normal")
-                sq_col = "#FFFFFF" if prs == "stop" else ("#FEE2E2" if hov == "stop" else "#FCA5A5")
-                stop_sq.recolor(fill=sq_col, outline=sq_col)
-
-        # 3. Quit icon
-        fill = "#7F1D2D" if prs == "quit" else ("#4C1D24" if hov == "quit" else "#161C27")
-        out = "#F87171" if prs == "quit" else ("#7F1D2D" if hov == "quit" else "#273142")
-        canvas.itemconfig(quit_circle, fill=fill, outline=out)
-        q_col = "#FFFFFF" if prs == "quit" else ("#FEE2E2" if hov == "quit" else "#94A3B8")
-        canvas.itemconfig(quit_x1, fill=q_col)
-        canvas.itemconfig(quit_x2, fill=q_col)
-
-        render_subtitle()
-
-    # Unified pointer handler: instant 0ms optimistic visual response on press, drag on left body
-    drag = {"active": False, "x": 0, "y": 0}
-
-    def on_motion(ev) -> None:
-        hit = hit_button(ev.x, ev.y)
-        if hit != cur["hover"]:
-            cur["hover"] = hit
-            canvas.configure(cursor="hand2" if hit else "")
-            refresh_icons()
-
-    def on_leave(_ev) -> None:
-        if cur["hover"] or cur["pressed"]:
-            cur["hover"] = ""
-            cur["pressed"] = ""
-            canvas.configure(cursor="")
-            refresh_icons()
-
-    def on_press(ev) -> None:
-        hit = hit_button(ev.x, ev.y)
-        if hit:
-            cur["pressed"] = hit
-            cur["hover"] = hit
-            # Instant optimistic feedback + fire command right on click down so non-active clicks feel crisp
-            if cur["state"] == "confirm":
-                if hit == "mute":
-                    apply_state("acting", "已确认，执行中", muted=cur["muted"], paused=cur["paused"])
-                    _yield_mac_focus()
-                    emit("confirm_approve")
-                elif hit == "stop":
-                    apply_state("muted" if cur["muted"] else "listening", "已取消", muted=cur["muted"], paused=cur["paused"])
-                    _yield_mac_focus()
-                    emit("confirm_reject")
-                elif hit == "quit":
-                    refresh_icons()
-                    emit("quit")
-                return
-            if hit == "mute":
-                cur["muted"] = not cur["muted"]
-                if not cur["paused"]:
-                    apply_state("muted" if cur["muted"] else "listening", "已静音" if cur["muted"] else "随时待命", muted=cur["muted"], paused=cur["paused"])
-                else:
-                    refresh_icons()
-                _yield_mac_focus()
-                emit("toggle_mute")
-            elif hit == "stop":
-                cur["paused"] = not cur["paused"]
-                if cur["paused"]:
-                    apply_state("paused", "人工接手 · 点 ▶ 继续", muted=cur["muted"], paused=True)
-                else:
-                    apply_state("muted" if cur["muted"] else "listening", "已静音" if cur["muted"] else "已恢复，请说", muted=cur["muted"], paused=False)
-                _yield_mac_focus()
-                emit("stop")
-            elif hit == "quit":
-                refresh_icons()
-                emit("quit")
-            return
-        drag["active"] = True
-        drag["x"], drag["y"] = ev.x, ev.y
-
-    def on_drag(ev) -> None:
-        if not drag["active"]:
-            return
-        root.geometry(f"+{root.winfo_x() + ev.x - drag['x']}+{root.winfo_y() + ev.y - drag['y']}")
-
-    def emit_bounds() -> None:
-        try:
-            if sys.platform == "win32":
-                from ctypes import wintypes
-
-                hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
-                rc = wintypes.RECT()
-                if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rc)):
-                    print(
-                        json.dumps({"bounds": [int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top)]}),
-                        flush=True,
-                    )
-                    return
-            print(json.dumps({"bounds": [int(root.winfo_x()), int(root.winfo_y()), int(w), int(h)]}), flush=True)
-        except Exception:
-            pass
-
-    def on_release(_ev) -> None:
-        was_drag = drag["active"]
-        drag["active"] = False
-        if was_drag:
-            emit_bounds()
-        if cur["pressed"]:
-            cur["pressed"] = ""
-            refresh_icons()
-
-    canvas.bind("<Motion>", on_motion)
-    canvas.bind("<Leave>", on_leave)
-    canvas.bind("<ButtonPress-1>", on_press)
-    canvas.bind("<B1-Motion>", on_drag)
-    canvas.bind("<ButtonRelease-1>", on_release)
-
-    def apply_state(st: str, detail: str, *, muted: bool | None = None, paused: bool | None = None) -> None:
-        theme = _THEME.get(st, _THEME["listening"])
-        cur["state"] = st
-        cur["detail"] = detail
-        if muted is not None:
-            cur["muted"] = bool(muted)
-        elif st == "muted":
-            cur["muted"] = True
-        elif st == "listening":
-            cur["muted"] = False
-        if paused is not None:
-            cur["paused"] = bool(paused)
-        elif st in ("paused", "stopped"):
-            cur["paused"] = True
-        elif st in ("listening", "thinking", "acting"):
-            cur["paused"] = False
-        pill.recolor(fill=theme["bg"], outline=theme["border"])
-        canvas.itemconfig(title_id, text=theme["label"], fill="#F8FAFC")
-        refresh_icons()
+    mx, px, qx = 294.0, 330.0, 366.0
+    btn_centers = (("mute", mx, cy), ("stop", px, cy), ("quit", qx, cy))
+    hit_r2 = 16.5 * 16.5
 
     inbox: queue.Queue[dict | None] = queue.Queue()
 
@@ -863,82 +613,1155 @@ def _run_hud_process() -> int:
 
     threading.Thread(target=stdin_reader, daemon=True).start()
 
-    passthrough_state = {"until": 0.0, "active": False}
-
-    def poll_inbox() -> None:
+    def emit(cmd: str, **extra: Any) -> None:
         try:
-            while True:
-                item = inbox.get_nowait()
-                if item is None:
-                    root.destroy()
-                    return
-                if "passthrough_ms" in item:
-                    ms = max(50, min(1500, int(item["passthrough_ms"])))
-                    passthrough_state["until"] = time.monotonic() + ms / 1000.0
-                    if not passthrough_state["active"]:
-                        _set_os_click_through(root, True)
-                        passthrough_state["active"] = True
-                    continue
-                apply_state(
-                    str(item.get("state", "listening")),
-                    str(item.get("detail", "")).strip(),
-                    muted=item.get("muted") if "muted" in item else None,
-                    paused=item.get("paused") if "paused" in item else None,
-                )
-        except queue.Empty:
+            payload: dict[str, Any] = {"cmd": cmd}
+            payload.update(extra)
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        except Exception:
             pass
 
-        if passthrough_state["active"] and time.monotonic() >= passthrough_state["until"]:
-            _set_os_click_through(root, False)
-            passthrough_state["active"] = False
+    def default_position() -> tuple[int, int]:
+        screen = app.primaryScreen()
+        geo = screen.geometry() if screen is not None else QRectF(0, 0, 1440, 900).toRect()
+        return geo.x() + max(0, (geo.width() - w) // 2), geo.y() + (32 if is_mac else 12)
 
-        root.after(12, poll_inbox)
+    def resolve_initial_position() -> tuple[int, int]:
+        dx, dy = default_position()
+        prefs = load_prefs()
+        sx, sy = prefs.get("hud_x"), prefs.get("hud_y")
+        if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
+            ix, iy = int(sx), int(sy)
+            # Ensure saved position still sits inside at least one connected screen
+            for scr in app.screens():
+                g = scr.geometry()
+                if g.x() - w // 2 <= ix <= g.x() + g.width() - w // 2 and g.y() <= iy <= g.y() + g.height() - h:
+                    return ix, iy
+        return dx, dy
 
-    def animate() -> None:
-        cur["phase"] += 0.24
-        ph = cur["phase"]
-        st = cur["state"]
-        theme = _THEME.get(st, _THEME["listening"])
-        accent = theme["accent"]
-        glow = theme["glow"]
+    class _HaloOverlay(QWidget):
+        """Click-through, capture-invisible breathing target ring shown during high-risk confirmation."""
 
-        if st == "listening":
-            canvas.itemconfig(pulse_ring, outline="")
-            canvas.itemconfig(core_dot, fill="")
-            heights = [
-                3.0 + 3.5 * abs(math.sin(ph)),
-                3.5 + 5.5 * abs(math.sin(ph + 1.1)),
-                3.0 + 3.5 * abs(math.sin(ph + 2.2)),
-            ]
-            for i, bar in enumerate(wave_bars):
-                bx = 21 + i * 5
-                hh = heights[i]
-                canvas.coords(bar, bx, cy - hh, bx, cy + hh)
-                canvas.itemconfig(bar, fill=accent, state="normal")
-        elif st in ("thinking", "acting", "confirm"):
-            for bar in wave_bars:
-                canvas.itemconfig(bar, state="hidden")
-            r = 6.0 + 3.2 * (0.5 + 0.5 * math.sin(ph * 1.3))
-            canvas.coords(pulse_ring, 26 - r, cy - r, 26 + r, cy + r)
-            canvas.itemconfig(pulse_ring, outline=accent if math.sin(ph * 1.3) > -0.2 else glow, width=1.6)
-            canvas.coords(core_dot, 22.5, cy - 3.5, 29.5, cy + 3.5)
-            canvas.itemconfig(core_dot, fill=accent)
-        else:
-            for bar in wave_bars:
-                canvas.itemconfig(bar, state="hidden")
-            canvas.coords(pulse_ring, 19, cy - 7, 33, cy + 7)
-            canvas.itemconfig(pulse_ring, outline=glow, width=1.4)
-            canvas.coords(core_dot, 22.5, cy - 3.5, 29.5, cy + 3.5)
-            canvas.itemconfig(core_dot, fill=accent)
+        def __init__(self) -> None:
+            super().__init__()
+            self._size = 76
+            self._phase = 0.0
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+                | Qt.WindowType.WindowTransparentForInput
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setFixedSize(self._size, self._size)
 
-        root.after(45, animate)
+        def show_at(self, tx: int, ty: int) -> None:
+            # On Windows mss uses physical pixels while Qt uses logical coords; scale by devicePixelRatio
+            dpr = 1.0
+            if sys.platform == "win32":
+                scr = app.primaryScreen()
+                if scr is not None:
+                    dpr = max(1.0, float(scr.devicePixelRatio()))
+            lx = round(tx / dpr) - self._size // 2
+            ly = round(ty / dpr) - self._size // 2
+            self.move(lx, ly)
+            if not self.isVisible():
+                self.show()
+                _apply_os_window_flags(self, level=1001, click_through=True)
+            else:
+                _keep_hud_on_top(self, level=1001)
+            self.update()
 
-    apply_state("listening", "随时待命")
-    root.after(120, lambda: (_apply_os_window_flags(root, win_key), emit_bounds()))
-    root.after(12, poll_inbox)
-    root.after(45, animate)
-    root.mainloop()
-    return 0
+        def tick(self, phase: float) -> None:
+            if self.isVisible():
+                self._phase = phase
+                self.update()
+
+        def paintEvent(self, _ev) -> None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            c = self._size / 2.0
+            pulse = 0.5 + 0.5 * math.sin(self._phase * 1.8)
+            r_outer = 21.0 + 7.5 * pulse
+            r_inner = 13.0 + 2.5 * pulse
+
+            # Soft outer glow ring
+            outer_col = QColor("#F59E0B")
+            outer_col.setAlpha(int(110 + 95 * (1.0 - pulse)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(outer_col, 2.2))
+            p.drawEllipse(QPointF(c, c), r_outer, r_outer)
+
+            # Inner crisp confirmation ring
+            inner_col = QColor("#FBBF24")
+            inner_col.setAlpha(225)
+            p.setPen(QPen(inner_col, 2.0))
+            p.drawEllipse(QPointF(c, c), r_inner, r_inner)
+
+            # Four precision reticle ticks
+            tick_col = QColor("#FEF3C7")
+            tick_col.setAlpha(230)
+            p.setPen(QPen(tick_col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QLineF(c - 9.0, c, c - 4.0, c))
+            p.drawLine(QLineF(c + 4.0, c, c + 9.0, c))
+            p.drawLine(QLineF(c, c - 9.0, c, c - 4.0))
+            p.drawLine(QLineF(c, c + 4.0, c, c + 9.0))
+            p.end()
+
+    class _RippleOverlay(QWidget):
+        """Subtle 220ms click-through, capture-invisible cyan ripple shown on normal AI clicks."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._size = 64
+            self._started_at = 0.0
+            self._duration_s = 0.22
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+                | Qt.WindowType.WindowTransparentForInput
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setFixedSize(self._size, self._size)
+
+        def flash(self, tx: int, ty: int) -> None:
+            dpr = 1.0
+            if sys.platform == "win32":
+                scr = app.primaryScreen()
+                if scr is not None:
+                    dpr = max(1.0, float(scr.devicePixelRatio()))
+            lx = round(tx / dpr) - self._size // 2
+            ly = round(ty / dpr) - self._size // 2
+            self._started_at = time.monotonic()
+            self.move(lx, ly)
+            if not self.isVisible():
+                self.show()
+                _apply_os_window_flags(self, level=1001, click_through=True)
+            else:
+                _keep_hud_on_top(self, level=1001)
+            self.update()
+
+        def tick(self) -> None:
+            if not self.isVisible():
+                return
+            if (time.monotonic() - self._started_at) >= self._duration_s:
+                self.hide()
+                return
+            self.update()
+
+        def paintEvent(self, _ev) -> None:
+            elapsed = time.monotonic() - self._started_at
+            t = max(0.0, min(1.0, elapsed / self._duration_s))
+            if t >= 1.0:
+                return
+            ease = 1.0 - (1.0 - t) * (1.0 - t)
+            c = self._size / 2.0
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+            ring_r = 5.0 + 21.0 * ease
+            ring_col = QColor("#22D3EE")
+            ring_col.setAlpha(int(215 * (1.0 - t)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(ring_col, max(1.0, 2.4 * (1.0 - 0.5 * t))))
+            p.drawEllipse(QPointF(c, c), ring_r, ring_r)
+
+            if t < 0.55:
+                dot_col = QColor("#6EE7B7")
+                dot_col.setAlpha(int(210 * (1.0 - t / 0.55)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(dot_col))
+                p.drawEllipse(QPointF(c, c), 3.2 * (1.0 - 0.4 * t), 3.2 * (1.0 - 0.4 * t))
+            p.end()
+
+    class _ControlPanel(QWidget):
+        """Sleek dark right-click Control Center floating above Full-Screen Spaces without stealing focus."""
+
+        def __init__(self, on_reset_pos: Callable[[], None]) -> None:
+            super().__init__()
+            self._on_reset_pos = on_reset_pos
+            self._settings: dict[str, Any] = {
+                "ptt": False,
+                "tts": "local",
+                "noise_profile": "standard",
+                "privacy_shield": True,
+                "privacy_keywords": [],
+                "mouse_takeover": True,
+                "confirm_enabled": True,
+                "monitor_count": 1,
+                "monitor_mode": "auto",  # "auto" | "1" | "2" ...
+                "sleeping": False,
+            }
+            self._panel_w = 322
+            font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setFixedWidth(self._panel_w)
+
+            self.setStyleSheet(
+                f"""
+                QFrame#RootCard {{
+                    background-color: #0C121D;
+                    border: 1px solid #243347;
+                    border-radius: 14px;
+                    font-family: "{font_family}";
+                }}
+                QLabel {{
+                    color: #E2E8F0;
+                    background: transparent;
+                    font-family: "{font_family}";
+                }}
+                QLabel#Section {{
+                    color: #64748B;
+                    font-size: 10px;
+                    font-weight: bold;
+                }}
+                QLabel#CostBadge {{
+                    background-color: #132132;
+                    color: #6EE7B7;
+                    border: 1px solid #1E3A5F;
+                    border-radius: 8px;
+                    padding: 2px 7px;
+                    font-size: 10px;
+                }}
+                QPushButton {{
+                    background-color: #162030;
+                    color: #CBD5E1;
+                    border: 1px solid #263549;
+                    border-radius: 7px;
+                    padding: 4px 9px;
+                    font-size: 11px;
+                    font-family: "{font_family}";
+                }}
+                QPushButton:hover {{
+                    background-color: #213047;
+                    color: #F8FAFC;
+                }}
+                QPushButton[active="true"] {{
+                    background-color: #0E4433;
+                    border-color: #34D399;
+                    color: #A7F3D0;
+                    font-weight: bold;
+                }}
+                QPushButton#ToggleBtn {{
+                    min-width: 52px;
+                    padding: 3px 8px;
+                    border-radius: 10px;
+                }}
+                QPushButton#CloseMini {{
+                    background: transparent;
+                    border: none;
+                    color: #94A3B8;
+                    font-size: 13px;
+                    padding: 0px 4px;
+                }}
+                QPushButton#CloseMini:hover {{
+                    color: #F8FAFC;
+                }}
+                QPushButton#DangerBtn {{
+                    background-color: #2A1419;
+                    border-color: #5C212E;
+                    color: #FCA5A5;
+                }}
+                QPushButton#DangerBtn:hover {{
+                    background-color: #4C1D24;
+                    color: #FFFFFF;
+                }}
+                QFrame#Sep {{
+                    background-color: #1B2738;
+                    max-height: 1px;
+                }}
+                """
+            )
+
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            card = QFrame()
+            card.setObjectName("RootCard")
+            outer.addWidget(card)
+
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(14, 12, 14, 12)
+            lay.setSpacing(8)
+
+            # Header
+            hdr = QHBoxLayout()
+            hdr.setSpacing(6)
+            title = QLabel("FastDive 控制台")
+            title.setStyleSheet("font-size: 12px; font-weight: bold; color: #F8FAFC;")
+            self._cost_lbl = QLabel("今日 ≈ ¥0.00")
+            self._cost_lbl.setObjectName("CostBadge")
+            close_x = QPushButton("×")
+            close_x.setObjectName("CloseMini")
+            close_x.setCursor(Qt.CursorShape.PointingHandCursor)
+            close_x.clicked.connect(self.hide)
+            hdr.addWidget(title)
+            hdr.addStretch(1)
+            hdr.addWidget(self._cost_lbl)
+            hdr.addWidget(close_x)
+            lay.addLayout(hdr)
+
+            def _add_sep() -> None:
+                s = QFrame()
+                s.setObjectName("Sep")
+                lay.addWidget(s)
+
+            def _make_toggle_row(label: str, key: str) -> QPushButton:
+                row = QHBoxLayout()
+                lbl = QLabel(label)
+                lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
+                btn = QPushButton("开")
+                btn.setObjectName("ToggleBtn")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _c=False, k=key: self._toggle_bool(k))
+                row.addWidget(lbl)
+                row.addStretch(1)
+                row.addWidget(btn)
+                lay.addLayout(row)
+                return btn
+
+            _add_sep()
+            sec1 = QLabel("语音与播报")
+            sec1.setObjectName("Section")
+            lay.addWidget(sec1)
+
+            self._toggle_btns: dict[str, QPushButton] = {}
+            self._toggle_btns["ptt"] = _make_toggle_row("按键说话 (按住右Option/右Alt)", "ptt")
+
+            # 3-way TTS segmented row
+            tts_row = QHBoxLayout()
+            tts_lbl = QLabel("语音播报")
+            tts_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
+            tts_row.addWidget(tts_lbl)
+            tts_row.addStretch(1)
+            self._tts_btns: dict[str, QPushButton] = {}
+            for val, txt in (("local", "本地零费"), ("cloud", "云端"), ("off", "关闭")):
+                b = QPushButton(txt)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(lambda _c=False, v=val: self._set_choice("tts", v))
+                tts_row.addWidget(b)
+                self._tts_btns[val] = b
+            lay.addLayout(tts_row)
+
+            # 4-way Noise Gate sensitivity selector (reduces cloud `ignore` token cost!)
+            ng_row = QHBoxLayout()
+            ng_lbl = QLabel("降噪防误触")
+            ng_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
+            ng_row.addWidget(ng_lbl)
+            ng_row.addStretch(1)
+            self._ng_btns: dict[str, QPushButton] = {}
+            for val, txt in (("off", "关"), ("quiet", "安静"), ("standard", "标准"), ("office", "办公")):
+                b = QPushButton(txt)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(lambda _c=False, v=val: self._set_choice("noise_profile", v))
+                ng_row.addWidget(b)
+                self._ng_btns[val] = b
+            lay.addLayout(ng_row)
+
+            _add_sep()
+            sec2 = QLabel("安全与隐私护盾")
+            sec2.setObjectName("Section")
+            lay.addWidget(sec2)
+
+            self._toggle_btns["privacy_shield"] = _make_toggle_row("隐私护盾 (密码/无痕/网银自动避让)", "privacy_shield")
+
+            # Custom privacy keywords editor row
+            kw_row = QHBoxLayout()
+            kw_row.setSpacing(6)
+            kw_lbl = QLabel("自定义避让词")
+            kw_lbl.setStyleSheet("font-size: 11px; color: #94A3B8;")
+            self._kw_preview = QLabel("未设置")
+            self._kw_preview.setStyleSheet("font-size: 10px; color: #A78BFA;")
+            kw_edit_btn = QPushButton("编辑")
+            kw_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            kw_edit_btn.clicked.connect(self._on_edit_privacy_keywords)
+            kw_row.addWidget(kw_lbl)
+            kw_row.addWidget(self._kw_preview, 1)
+            kw_row.addWidget(kw_edit_btn)
+            lay.addLayout(kw_row)
+
+            self._toggle_btns["mouse_takeover"] = _make_toggle_row("抢鼠标自动让权", "mouse_takeover")
+            self._toggle_btns["confirm_enabled"] = _make_toggle_row("高危操作物理确认闸门", "confirm_enabled")
+
+            # Monitor selector row (dynamically populated)
+            self._mon_sep = QFrame()
+            self._mon_sep.setObjectName("Sep")
+            lay.addWidget(self._mon_sep)
+            self._mon_wrap = QWidget()
+            self._mon_row = QHBoxLayout(self._mon_wrap)
+            self._mon_row.setContentsMargins(0, 0, 0, 0)
+            self._mon_row.setSpacing(6)
+            lay.addWidget(self._mon_wrap)
+            self._mon_btns: dict[str, QPushButton] = {}
+
+            _add_sep()
+            # Footer quick actions
+            act_row = QHBoxLayout()
+            act_row.setSpacing(6)
+            self._sleep_btn = QPushButton("立即休眠")
+            self._sleep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._sleep_btn.clicked.connect(self._on_sleep_click)
+
+            doc_btn = QPushButton("环境体检")
+            doc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            doc_btn.clicked.connect(self._on_doctor_click)
+
+            rst_btn = QPushButton("复位")
+            rst_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rst_btn.clicked.connect(self._on_reset_click)
+
+            quit_btn = QPushButton("退出")
+            quit_btn.setObjectName("DangerBtn")
+            quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            quit_btn.clicked.connect(self._on_quit_click)
+
+            act_row.addWidget(self._sleep_btn)
+            act_row.addWidget(doc_btn)
+            act_row.addWidget(rst_btn)
+            act_row.addWidget(quit_btn)
+            lay.addLayout(act_row)
+
+            self._refresh_ui()
+
+        def sync_settings(self, updates: dict[str, Any]) -> None:
+            self._settings.update(updates)
+            self._refresh_ui()
+
+        def _toggle_bool(self, key: str) -> None:
+            new_val = not bool(self._settings.get(key))
+            self._settings[key] = new_val
+            self._refresh_ui()
+            emit("setting", key=key, value=new_val)
+
+        def _set_choice(self, key: str, val: str) -> None:
+            self._settings[key] = val
+            self._refresh_ui()
+            emit("setting", key=key, value=val)
+
+        def _on_edit_privacy_keywords(self) -> None:
+            self.hide()
+            font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
+            dlg = QDialog()
+            dlg.setWindowTitle("自定义隐私避让词")
+            dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+            dlg.setFixedWidth(400)
+            dlg.setStyleSheet(
+                f"""
+                QDialog {{ background-color: #0B1018; color: #F8FAFC; font-family: "{font_family}"; }}
+                QLabel {{ color: #CBD5E1; font-size: 12px; }}
+                QLineEdit {{
+                    background-color: #0F172A; color: #F8FAFC;
+                    border: 1px solid #334155; border-radius: 7px; padding: 7px 10px; font-size: 12px;
+                }}
+                QLineEdit:focus {{ border-color: #A78BFA; }}
+                QPushButton {{
+                    background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155;
+                    border-radius: 7px; padding: 6px 14px; font-size: 12px;
+                }}
+                QPushButton:hover {{ background-color: #334155; }}
+                QPushButton#SaveBtn {{
+                    background-color: #6D28D9; border-color: #8B5CF6; color: #FFFFFF; font-weight: bold;
+                }}
+                QPushButton#SaveBtn:hover {{ background-color: #7C3AED; }}
+                """
+            )
+            dl = QVBoxLayout(dlg)
+            dl.setContentsMargins(16, 14, 16, 14)
+            dl.setSpacing(10)
+            tip = QLabel("输入需要自动暂停截屏的应用名或窗口标题关键词（用逗号分隔）：")
+            tip.setWordWrap(True)
+            inp = QLineEdit()
+            inp.setPlaceholderText("例如：招商银行, 公司内网, 工资条")
+            cur_kws = self._settings.get("privacy_keywords") or []
+            if isinstance(cur_kws, list) and cur_kws:
+                inp.setText(", ".join(str(k) for k in cur_kws))
+            row = QHBoxLayout()
+            clear_btn = QPushButton("清空")
+            cancel_btn = QPushButton("取消")
+            save_btn = QPushButton("保存并生效")
+            save_btn.setObjectName("SaveBtn")
+            row.addWidget(clear_btn)
+            row.addStretch(1)
+            row.addWidget(cancel_btn)
+            row.addWidget(save_btn)
+            dl.addWidget(tip)
+            dl.addWidget(inp)
+            dl.addLayout(row)
+
+            clear_btn.clicked.connect(lambda: inp.setText(""))
+            cancel_btn.clicked.connect(dlg.reject)
+            save_btn.clicked.connect(dlg.accept)
+            inp.returnPressed.connect(dlg.accept)
+
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                raw = inp.text().strip()
+                import re as _re
+
+                kws = [k.strip() for k in _re.split(r"[,，;；]+", raw) if k.strip()]
+                self._settings["privacy_keywords"] = kws
+                self._refresh_ui()
+                emit("setting", key="privacy_keywords", value=kws)
+
+        def _on_sleep_click(self) -> None:
+            emit("toggle_sleep")
+            self.hide()
+
+        def _on_doctor_click(self) -> None:
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "fastdive.doctor"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+            self.hide()
+
+        def _on_reset_click(self) -> None:
+            self._on_reset_pos()
+            self.hide()
+
+        def _on_quit_click(self) -> None:
+            self.hide()
+            emit("quit")
+
+        def refresh_cost(self) -> None:
+            toks, cny = today_usage_brief()
+            if toks >= 10_000:
+                tok_s = f"{toks / 10_000.0:.1f}万"
+            elif toks > 0:
+                tok_s = f"{toks:,}"
+            else:
+                tok_s = "0"
+            self._cost_lbl.setText(f"今日 ≈ ¥{cny:.2f} · {tok_s} tok")
+
+        def _refresh_ui(self) -> None:
+            for key, btn in self._toggle_btns.items():
+                on = bool(self._settings.get(key))
+                btn.setText("已开启" if on else "已关闭")
+                btn.setProperty("active", "true" if on else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+            cur_tts = str(self._settings.get("tts") or "local")
+            for val, btn in self._tts_btns.items():
+                btn.setProperty("active", "true" if cur_tts == val else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+            cur_ng = str(self._settings.get("noise_profile") or "standard")
+            for val, btn in self._ng_btns.items():
+                btn.setProperty("active", "true" if cur_ng == val else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+            kws = self._settings.get("privacy_keywords") or []
+            if isinstance(kws, list) and kws:
+                preview = ", ".join(str(k) for k in kws)
+                if len(preview) > 14:
+                    preview = preview[:13] + "…"
+                self._kw_preview.setText(preview)
+            else:
+                self._kw_preview.setText("未设置")
+
+            mon_cnt = max(1, int(self._settings.get("monitor_count") or 1))
+            show_mon = mon_cnt > 1
+            self._mon_sep.setVisible(show_mon)
+            self._mon_wrap.setVisible(show_mon)
+            if show_mon:
+                while self._mon_row.count():
+                    it = self._mon_row.takeAt(0)
+                    if it.widget() is not None:
+                        it.widget().deleteLater()
+                self._mon_btns.clear()
+                mlbl = QLabel("屏幕")
+                mlbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
+                self._mon_row.addWidget(mlbl)
+                self._mon_row.addStretch(1)
+                cur_m = str(self._settings.get("monitor_mode") or "auto")
+                choices = [("auto", "自动跟随")] + [(str(i), f"{i}号屏") for i in range(1, min(mon_cnt, 4) + 1)]
+                for val, txt in choices:
+                    b = QPushButton(txt)
+                    b.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b.setProperty("active", "true" if cur_m == val else "false")
+                    b.clicked.connect(lambda _c=False, v=val: self._set_choice("monitor_mode", v))
+                    self._mon_row.addWidget(b)
+                    self._mon_btns[val] = b
+
+            is_sleep = bool(self._settings.get("sleeping"))
+            self._sleep_btn.setText("唤醒连接" if is_sleep else "立即休眠")
+            self._sleep_btn.setProperty("active", "true" if is_sleep else "false")
+            self._sleep_btn.style().unpolish(self._sleep_btn)
+            self._sleep_btn.style().polish(self._sleep_btn)
+            self.adjustSize()
+
+        def toggle_near(self, anchor_pill: QWidget) -> None:
+            if self.isVisible():
+                self.hide()
+                return
+            self.refresh_cost()
+            self._refresh_ui()
+            self.adjustSize()
+            ph = self.sizeHint().height()
+            pw = self._panel_w
+            scr = app.screenAt(anchor_pill.geometry().center()) or app.primaryScreen()
+            sg = scr.geometry() if scr is not None else QRectF(0, 0, 1440, 900).toRect()
+            tx = anchor_pill.x() + (anchor_pill.width() - pw) // 2
+            tx = max(sg.x() + 8, min(sg.x() + sg.width() - pw - 8, tx))
+            below_y = anchor_pill.y() + anchor_pill.height() + 8
+            if below_y + ph <= sg.y() + sg.height() - 8:
+                ty = below_y
+            else:
+                ty = max(sg.y() + 8, anchor_pill.y() - ph - 8)
+            self.move(tx, ty)
+            self.show()
+            _apply_os_window_flags(self, level=1001, click_through=False)
+
+    halo = _HaloOverlay()
+    ripple = _RippleOverlay()
+
+    class _HudPill(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setMouseTracking(True)
+            self.setFixedSize(w, h)
+
+            ix, iy = resolve_initial_position()
+            self.move(ix, iy)
+
+            font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
+            self._font_title = QFont(font_family, 12 if is_mac else 10, QFont.Weight.Bold)
+            self._font_sub = QFont(font_family, 11 if is_mac else 9, QFont.Weight.Normal)
+
+            self._state = "listening"
+            self._detail = "随时待命"
+            self._muted = False
+            self._paused = False
+            self._hover = ""
+            self._pressed = ""
+            self._phase = 0.0
+            self._level = 0.0
+            self._level_smooth = 0.0
+            self._level_ts = 0.0
+            self._confirm_start = 0.0
+            self._confirm_deadline = 0.0
+
+            self._dragging = False
+            self._drag_origin = QPoint(0, 0)
+            self._win_origin = QPoint(ix, iy)
+
+            self._passthrough_until = 0.0
+            self._passthrough_active = False
+
+            self._panel = _ControlPanel(on_reset_pos=self.reset_position)
+
+            self._poll_timer = QTimer(self)
+            self._poll_timer.timeout.connect(self._poll_inbox)
+            self._poll_timer.start(15)
+
+            self._anim_timer = QTimer(self)
+            self._anim_timer.timeout.connect(self._tick_anim)
+            self._anim_timer.start(33)
+
+            self._top_timer = QTimer(self)
+            self._top_timer.timeout.connect(self._keep_all_on_top)
+            self._top_timer.start(800)
+
+        def reset_position(self) -> None:
+            dx, dy = default_position()
+            self.move(dx, dy)
+            save_prefs({"hud_x": None, "hud_y": None})
+            self.emit_bounds()
+
+        def _keep_all_on_top(self) -> None:
+            _keep_hud_on_top(self, level=1000)
+            if self._panel.isVisible():
+                _keep_hud_on_top(self._panel, level=1001)
+            if halo.isVisible():
+                _keep_hud_on_top(halo, level=1001)
+
+        def _hit_button(self, ex: float, ey: float) -> str:
+            for name, bx, by in btn_centers:
+                dx, dy = ex - bx, ey - by
+                if dx * dx + dy * dy <= hit_r2:
+                    return name
+            return ""
+
+        def apply_state(
+            self,
+            st: str,
+            detail: str,
+            *,
+            muted: bool | None = None,
+            paused: bool | None = None,
+            confirm_timeout_s: float | None = None,
+            halo_xy: list[int] | None = None,
+        ) -> None:
+            self._state = st if st in _THEME else "listening"
+            self._detail = detail
+            if muted is not None:
+                self._muted = bool(muted)
+            elif st == "muted":
+                self._muted = True
+            elif st == "listening":
+                self._muted = False
+            if paused is not None:
+                self._paused = bool(paused)
+            elif st in ("paused", "stopped", "sleeping"):
+                self._paused = True
+            elif st in ("listening", "thinking", "acting"):
+                self._paused = False
+
+            self._panel.sync_settings({"sleeping": self._state == "sleeping"})
+
+            if self._state == "confirm":
+                now_m = time.monotonic()
+                dur = float(confirm_timeout_s) if (confirm_timeout_s and confirm_timeout_s > 0) else 15.0
+                self._confirm_start = now_m
+                self._confirm_deadline = now_m + dur
+                if isinstance(halo_xy, list) and len(halo_xy) == 2:
+                    halo.show_at(int(halo_xy[0]), int(halo_xy[1]))
+            else:
+                self._confirm_start = 0.0
+                self._confirm_deadline = 0.0
+                if halo.isVisible():
+                    halo.hide()
+            self.update()
+
+        def emit_bounds(self) -> None:
+            try:
+                if sys.platform == "win32":
+                    from ctypes import wintypes
+
+                    hwnd = int(self.winId())
+                    rc = wintypes.RECT()
+                    if hwnd and ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                        print(
+                            json.dumps(
+                                {
+                                    "bounds": [
+                                        int(rc.left),
+                                        int(rc.top),
+                                        int(rc.right - rc.left),
+                                        int(rc.bottom - rc.top),
+                                    ]
+                                }
+                            ),
+                            flush=True,
+                        )
+                        return
+                print(json.dumps({"bounds": [int(self.x()), int(self.y()), int(w), int(h)]}), flush=True)
+            except Exception:
+                pass
+
+        def _poll_inbox(self) -> None:
+            try:
+                while True:
+                    item = inbox.get_nowait()
+                    if item is None:
+                        self._panel.hide()
+                        halo.hide()
+                        ripple.hide()
+                        app.quit()
+                        return
+                    if "ripple" in item and isinstance(item["ripple"], list) and len(item["ripple"]) == 2:
+                        try:
+                            ripple.flash(int(item["ripple"][0]), int(item["ripple"][1]))
+                        except (TypeError, ValueError):
+                            pass
+                        continue
+                    if "level" in item:
+                        try:
+                            self._level = max(0.0, min(1.0, float(item["level"])))
+                            self._level_ts = time.monotonic()
+                        except (TypeError, ValueError):
+                            pass
+                        continue
+                    if "settings" in item and isinstance(item["settings"], dict):
+                        self._panel.sync_settings(item["settings"])
+                        continue
+                    if "passthrough_ms" in item:
+                        ms = max(50, min(1500, int(item["passthrough_ms"])))
+                        self._passthrough_until = time.monotonic() + ms / 1000.0
+                        if not self._passthrough_active:
+                            _set_os_click_through(self, True)
+                            self._passthrough_active = True
+                        continue
+                    self.apply_state(
+                        str(item.get("state", "listening")),
+                        str(item.get("detail", "")).strip(),
+                        muted=item.get("muted") if "muted" in item else None,
+                        paused=item.get("paused") if "paused" in item else None,
+                        confirm_timeout_s=item.get("confirm_timeout_s"),
+                        halo_xy=item.get("halo_xy"),
+                    )
+            except queue.Empty:
+                pass
+
+            if self._passthrough_active and time.monotonic() >= self._passthrough_until:
+                _set_os_click_through(self, False)
+                self._passthrough_active = False
+
+        def _tick_anim(self) -> None:
+            self._phase += 0.19
+            if self._state == "listening":
+                now_t = time.monotonic()
+                target = self._level if (now_t - self._level_ts) <= 0.28 else 0.0
+                alpha = 0.62 if target > self._level_smooth else 0.28
+                self._level_smooth += (target - self._level_smooth) * alpha
+                if self._level_smooth < 0.005:
+                    self._level_smooth = 0.0
+            halo.tick(self._phase)
+            ripple.tick()
+            self.update()
+
+        def mouseMoveEvent(self, ev) -> None:
+            if self._dragging:
+                delta = ev.globalPosition().toPoint() - self._drag_origin
+                self.move(self._win_origin + delta)
+                return
+            pos = ev.position()
+            hit = self._hit_button(pos.x(), pos.y())
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hit else Qt.CursorShape.OpenHandCursor)
+            if hit != self._hover:
+                self._hover = hit
+                self.update()
+
+        def leaveEvent(self, _ev) -> None:
+            if not self._dragging:
+                self.unsetCursor()
+            if self._hover or self._pressed:
+                self._hover = ""
+                self._pressed = ""
+                self.update()
+
+        def mousePressEvent(self, ev) -> None:
+            if ev.button() == Qt.MouseButton.RightButton:
+                self._panel.toggle_near(self)
+                return
+            if ev.button() != Qt.MouseButton.LeftButton:
+                return
+            if self._panel.isVisible():
+                self._panel.hide()
+            pos = ev.position()
+            hit = self._hit_button(pos.x(), pos.y())
+            if hit:
+                self._pressed = hit
+                self._hover = hit
+                if self._state == "confirm":
+                    if hit == "mute":
+                        self.apply_state("acting", "已确认，执行中", muted=self._muted, paused=self._paused)
+                        emit("confirm_approve")
+                    elif hit == "stop":
+                        self.apply_state(
+                            "muted" if self._muted else "listening",
+                            "已取消",
+                            muted=self._muted,
+                            paused=self._paused,
+                        )
+                        emit("confirm_reject")
+                    elif hit == "quit":
+                        self.apply_state("stopped", "正在退出...", muted=self._muted, paused=self._paused)
+                        emit("quit")
+                    return
+                if self._state == "sleeping" and hit in ("mute", "stop"):
+                    self.apply_state("thinking", "正在唤醒连接...", muted=self._muted, paused=False)
+                    emit("toggle_sleep")
+                    return
+                if hit == "mute":
+                    self._muted = not self._muted
+                    if not self._paused:
+                        self.apply_state(
+                            "muted" if self._muted else "listening",
+                            "已静音" if self._muted else "随时待命",
+                            muted=self._muted,
+                            paused=self._paused,
+                        )
+                    else:
+                        self.update()
+                    emit("toggle_mute")
+                elif hit == "stop":
+                    self._paused = not self._paused
+                    if self._paused:
+                        self.apply_state("paused", "人工接手 · 点 ▶ 继续", muted=self._muted, paused=True)
+                    else:
+                        self.apply_state(
+                            "muted" if self._muted else "listening",
+                            "已静音" if self._muted else "已恢复，请说",
+                            muted=self._muted,
+                            paused=False,
+                        )
+                    emit("stop")
+                elif hit == "quit":
+                    self.apply_state("stopped", "正在退出...", muted=self._muted, paused=self._paused)
+                    emit("quit")
+                return
+
+            self._dragging = True
+            self._drag_origin = ev.globalPosition().toPoint()
+            self._win_origin = self.pos()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+        def mouseReleaseEvent(self, ev) -> None:
+            if ev.button() != Qt.MouseButton.LeftButton:
+                return
+            if self._dragging:
+                self._dragging = False
+                pos = ev.position()
+                hit = self._hit_button(pos.x(), pos.y())
+                self.setCursor(Qt.CursorShape.PointingHandCursor if hit else Qt.CursorShape.OpenHandCursor)
+                save_prefs({"hud_x": int(self.x()), "hud_y": int(self.y())})
+                self.emit_bounds()
+            if self._pressed:
+                self._pressed = ""
+                self.update()
+
+        def _subtitle_text_and_color(self) -> tuple[str, str]:
+            st = self._state
+            hov = self._hover
+            is_confirm = st == "confirm"
+            if hov == "mute":
+                if is_confirm:
+                    return "确认执行 (Ctrl+Shift+Y)", "#6EE7B7"
+                if st == "sleeping":
+                    return "点击唤醒 FastDive", "#6EE7B7"
+                return ("点击恢复麦克风" if self._muted else "点击静音麦克风"), "#CBD5E1"
+            if hov == "stop":
+                if is_confirm:
+                    return "取消该操作", "#FCA5A5"
+                if st == "sleeping":
+                    return "点击唤醒 FastDive", "#6EE7B7"
+                return ("点击继续 AI 接管" if self._paused else "急停并由人工接手"), "#CBD5E1"
+            if hov == "quit":
+                return "退出 FastDive", "#FCA5A5"
+            label = _THEME.get(st, _THEME["listening"])["label"]
+            detail = self._detail
+            sub = detail if (detail and detail != label) else "FastDive"
+            if is_confirm and self._confirm_deadline > 0:
+                rem = max(0, int(math.ceil(self._confirm_deadline - time.monotonic())))
+                sub = f"{sub} ({rem}s)"
+            col = (
+                "#FDE68A"
+                if is_confirm
+                else ("#C4B5FD" if st == "privacy" else ("#94A3B8" if detail else "#475569"))
+            )
+            return sub, col
+
+        def paintEvent(self, _ev) -> None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+            st = self._state
+            theme = _THEME.get(st, _THEME["listening"])
+            accent = theme["accent"]
+            glow = theme["glow"]
+
+            # 1. Outer opaque rounded pill
+            pill_rect = QRectF(pad, pad, w - 2.0 * pad, h - 2.0 * pad)
+            radius = (h - 2.0 * pad) / 2.0
+            p.setBrush(QBrush(QColor(theme["bg"])))
+            p.setPen(QPen(QColor(theme["border"]), 1.2))
+            p.drawRoundedRect(pill_rect, radius, radius)
+
+            # 1b. Confirm 15s countdown progress bar clipped cleanly to pill bottom edge
+            if st == "confirm" and self._confirm_deadline > self._confirm_start:
+                total = max(0.1, self._confirm_deadline - self._confirm_start)
+                frac = max(0.0, min(1.0, (self._confirm_deadline - time.monotonic()) / total))
+                if frac > 0.0:
+                    p.save()
+                    clip = QPainterPath()
+                    clip.addRoundedRect(pill_rect.adjusted(0.8, 0.8, -0.8, -0.8), radius - 0.8, radius - 0.8)
+                    p.setClipPath(clip)
+                    bar_col = QColor("#F87171" if frac < 0.25 else "#F59E0B")
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(bar_col))
+                    bar_w = (w - 2.0 * pad) * frac
+                    p.drawRect(QRectF(pad, h - pad - 2.8, bar_w, 2.8))
+                    p.restore()
+
+            # 2. Left status indicator (centered at x=26)
+            ph = self._phase
+            if st == "listening":
+                smooth = self._level_smooth
+                if smooth < 0.03:
+                    heights = (1.6, 2.2, 1.6)
+                    bar_col_s = "#247A5E"
+                else:
+                    m0 = 0.72 + 0.28 * abs(math.sin(ph * 1.45))
+                    m1 = 0.88 + 0.12 * abs(math.sin(ph * 1.15 + 0.9))
+                    m2 = 0.72 + 0.28 * abs(math.sin(ph * 1.45 + 2.1))
+                    heights = (
+                        1.8 + smooth * 7.8 * m0,
+                        2.2 + smooth * 9.6 * m1,
+                        1.8 + smooth * 7.8 * m2,
+                    )
+                    bar_col_s = "#6EE7B7" if smooth > 0.65 else accent
+                bar_pen = QPen(QColor(bar_col_s), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                p.setPen(bar_pen)
+                for i, hh in enumerate(heights):
+                    bx = 21.0 + i * 5.0
+                    p.drawLine(QLineF(bx, cy - hh, bx, cy + hh))
+            elif st in ("thinking", "acting", "writing", "confirm"):
+                r = 6.5 + 3.2 * (0.5 + 0.5 * math.sin(ph * 1.3))
+                ring_col = accent if math.sin(ph * 1.3) > -0.2 else glow
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(ring_col), 1.6))
+                p.drawEllipse(QPointF(26.0, cy), r, r)
+                p.setBrush(QBrush(QColor(accent)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawEllipse(QPointF(26.0, cy), 3.5, 3.5)
+            else:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(glow), 1.4))
+                p.drawEllipse(QPointF(26.0, cy), 7.5, 7.5)
+                p.setBrush(QBrush(QColor(accent)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawEllipse(QPointF(26.0, cy), 3.5, 3.5)
+
+            # 3. Title + dynamically elided subtitle (never overlaps divider at x=270)
+            label = theme["label"]
+            p.setFont(self._font_title)
+            p.setPen(QColor("#F8FAFC"))
+            fm_title = QFontMetrics(self._font_title)
+            title_w = fm_title.horizontalAdvance(label)
+            p.drawText(
+                QRectF(46.0, 0.0, title_w + 6.0, float(h)),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                label,
+            )
+
+            sub_text, sub_col = self._subtitle_text_and_color()
+            sub_x = 46.0 + title_w + 8.0
+            max_sub_w = max(20.0, 263.0 - sub_x)
+            p.setFont(self._font_sub)
+            p.setPen(QColor(sub_col))
+            fm_sub = QFontMetrics(self._font_sub)
+            elided = fm_sub.elidedText(sub_text, Qt.TextElideMode.ElideRight, int(max_sub_w))
+            p.drawText(
+                QRectF(sub_x, 0.5, max_sub_w, float(h)),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elided,
+            )
+
+            # 4. Divider
+            p.setPen(QPen(QColor("#1E293B"), 1.0))
+            p.drawLine(QLineF(270.0, 14.0, 270.0, h - 14.0))
+
+            # 5. Three circular vector icon buttons
+            hov, prs = self._hover, self._pressed
+            is_confirm = st == "confirm"
+
+            # Button 1: Mute/Unmute OR Confirm ✓
+            if is_confirm:
+                b1_fill = "#1F6B50" if prs == "mute" else ("#164E3B" if hov == "mute" else "#103227")
+                b1_out = "#6EE7B7" if prs == "mute" else ("#34D399" if hov == "mute" else "#1E5E47")
+                p.setBrush(QBrush(QColor(b1_fill)))
+                p.setPen(QPen(QColor(b1_out), 1.0))
+                p.drawEllipse(QPointF(mx, cy), r_btn, r_btn)
+                ok_col = "#FFFFFF" if prs == "mute" else ("#A7F3D0" if hov == "mute" else "#34D399")
+                p.setPen(QPen(QColor(ok_col), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.drawPolyline(QPolygonF([QPointF(mx - 5.2, cy + 0.4), QPointF(mx - 1.4, cy + 4.4), QPointF(mx + 5.6, cy - 4.4)]))
+            else:
+                if self._muted:
+                    b1_fill = "#475569" if prs == "mute" else ("#334155" if hov == "mute" else "#232E40")
+                    b1_out = "#94A3B8" if prs == "mute" else ("#64748B" if hov == "mute" else "#475569")
+                    fg = "#CBD5E1" if hov == "mute" else "#94A3B8"
+                else:
+                    b1_fill = "#334155" if prs == "mute" else ("#24334A" if hov == "mute" else "#172030")
+                    b1_out = "#60A5FA" if prs == "mute" else ("#3B4E6B" if hov == "mute" else "#283548")
+                    fg = "#F8FAFC" if hov == "mute" else "#CBD5E1"
+                p.setBrush(QBrush(QColor(b1_fill)))
+                p.setPen(QPen(QColor(b1_out), 1.0))
+                p.drawEllipse(QPointF(mx, cy), r_btn, r_btn)
+
+                p.setPen(QPen(QColor(fg), 4.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QLineF(mx, cy - 4.6, mx, cy - 0.8))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(fg), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawArc(QRectF(mx - 5.2, cy - 4.2, 10.4, 7.8), 180 * 16, 180 * 16)
+                p.drawLine(QLineF(mx, cy + 3.6, mx, cy + 6.4))
+                p.drawLine(QLineF(mx - 2.8, cy + 6.4, mx + 2.8, cy + 6.4))
+                if self._muted:
+                    p.setPen(QPen(QColor("#F87171"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawLine(QLineF(mx - 6.0, cy - 6.0, mx + 6.0, cy + 6.0))
+
+            # Button 2: Stop ■ / Play ▶ OR Reject ✗
+            if is_confirm:
+                b2_fill = "#7F1D2D" if prs == "stop" else ("#581C26" if hov == "stop" else "#2A1419")
+                b2_out = "#F87171" if prs == "stop" else ("#991B1B" if hov == "stop" else "#4E1F29")
+                p.setBrush(QBrush(QColor(b2_fill)))
+                p.setPen(QPen(QColor(b2_out), 1.0))
+                p.drawEllipse(QPointF(px, cy), r_btn, r_btn)
+                no_col = "#FFFFFF" if prs == "stop" else ("#FEE2E2" if hov == "stop" else "#FCA5A5")
+                p.setPen(QPen(QColor(no_col), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QLineF(px - 4.5, cy - 4.5, px + 4.5, cy + 4.5))
+                p.drawLine(QLineF(px + 4.5, cy - 4.5, px - 4.5, cy + 4.5))
+            elif self._paused or st == "sleeping":
+                b2_fill = "#1F6B50" if prs == "stop" else ("#164E3B" if hov == "stop" else "#103227")
+                b2_out = "#6EE7B7" if prs == "stop" else ("#34D399" if hov == "stop" else "#1E5E47")
+                p.setBrush(QBrush(QColor(b2_fill)))
+                p.setPen(QPen(QColor(b2_out), 1.0))
+                p.drawEllipse(QPointF(px, cy), r_btn, r_btn)
+                tri_col = "#A7F3D0" if prs == "stop" else ("#6EE7B7" if hov == "stop" else "#34D399")
+                p.setBrush(QBrush(QColor(tri_col)))
+                p.setPen(QPen(QColor(tri_col), 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.drawPolygon(QPolygonF([QPointF(px - 3.2, cy - 5.4), QPointF(px + 5.6, cy), QPointF(px - 3.2, cy + 5.4)]))
+            else:
+                b2_fill = "#7F1D2D" if prs == "stop" else ("#581C26" if hov == "stop" else "#2A1419")
+                b2_out = "#F87171" if prs == "stop" else ("#991B1B" if hov == "stop" else "#4E1F29")
+                p.setBrush(QBrush(QColor(b2_fill)))
+                p.setPen(QPen(QColor(b2_out), 1.0))
+                p.drawEllipse(QPointF(px, cy), r_btn, r_btn)
+                sq_col = "#FFFFFF" if prs == "stop" else ("#FEE2E2" if hov == "stop" else "#FCA5A5")
+                p.setBrush(QBrush(QColor(sq_col)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(QRectF(px - 4.6, cy - 4.6, 9.2, 9.2), 1.8, 1.8)
+
+            # Button 3: Quit ×
+            b3_fill = "#7F1D2D" if prs == "quit" else ("#4C1D24" if hov == "quit" else "#161C27")
+            b3_out = "#F87171" if prs == "quit" else ("#7F1D2D" if hov == "quit" else "#273142")
+            p.setBrush(QBrush(QColor(b3_fill)))
+            p.setPen(QPen(QColor(b3_out), 1.0))
+            p.drawEllipse(QPointF(qx, cy), r_btn, r_btn)
+            q_col = "#FFFFFF" if prs == "quit" else ("#FEE2E2" if hov == "quit" else "#94A3B8")
+            p.setPen(QPen(QColor(q_col), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QLineF(qx - 4.4, cy - 4.4, qx + 4.4, cy + 4.4))
+            p.drawLine(QLineF(qx + 4.4, cy - 4.4, qx - 4.4, cy + 4.4))
+
+            p.end()
+
+    pill = _HudPill()
+    pill.show()
+    _apply_os_window_flags(pill, level=1000)
+
+    def finish_setup() -> None:
+        _apply_os_window_flags(pill, level=1000)
+        pill.emit_bounds()
+
+    QTimer.singleShot(120, finish_setup)
+    return int(app.exec())
 
 
 if __name__ == "__main__":

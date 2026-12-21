@@ -6,7 +6,7 @@ from .dsl import Action, StreamDSLParser
 from .engine import FastDiveEngine
 from .llm import LLMJob, StreamingLLMClient
 from .screen import CapturedFrame, ChangeGate, MssScreen
-from .speaker import CloudSpeaker, NullSpeaker, Speaker
+from .speaker import CloudSpeaker, LocalSpeaker, NullSpeaker, Speaker, make_speaker
 from .usage import UsageTracker
 from .wire import RealtimeWire, open_wire
 
@@ -20,6 +20,7 @@ __all__ = [
     "DryRunActuator",
     "FastDiveEngine",
     "LLMJob",
+    "LocalSpeaker",
     "MssScreen",
     "NullSpeaker",
     "RealtimeWire",
@@ -28,5 +29,6 @@ __all__ = [
     "StreamingLLMClient",
     "UsageTracker",
     "make_actuator",
+    "make_speaker",
     "open_wire",
 ]
