@@ -84,7 +84,7 @@ winddive/
 ### 2. 安装依赖
 
 ```bash
-git clone <your-winddive-repo-url>
+git clone https://github.com/xxxxxpf/winddive.git
 cd winddive
 
 # 建议使用 conda 或 venv 创建独立环境（以 conda 为例）
