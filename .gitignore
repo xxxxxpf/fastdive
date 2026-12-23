@@ -1,10 +1,37 @@
+# Secrets & local runtime configs
 .env
-plan.md
+.env.*
+!.env.example
 last_run.log
+*.log
+
+# Model weights & local server state (NEVER commit!)
+model/
+server/data/
+server/logs/
+*.db
+*.db-wal
+*.db-shm
+.admin_token
+
+# Build & packaging outputs
+build/
+dist/
+assets/LiteDive.icns
+*.egg-info/
+
+# Python / OS / Editor artifacts
 __pycache__/
 *.pyc
+*.pyo
+.venv/
+venv/
 .local/
 .DS_Store
+Thumbs.db
+
+# Scratch / legacy
+plan.md
 report/
 tests/
 *.aux
@@ -13,5 +40,3 @@ tests/
 *.fls
 *.fdb_latexmk
 *.synctex.gz
-
-

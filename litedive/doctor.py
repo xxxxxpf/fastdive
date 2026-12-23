@@ -94,29 +94,37 @@ def run_preflight_checks(cfg: Config) -> list[CheckResult]:
     """Run all lightweight environment checks (<200ms total, never triggers blocking prompts)."""
     results: list[CheckResult] = []
 
-    # 1. Generic Realtime API credentials
+    # 1. GPU Gateway endpoint & API Key
     try:
         cfg.validate()
-        host = urlsplit(cfg.endpoint).netloc or "自定义 WSS"
-        results.append(CheckResult("credentials", "Realtime API 凭证", "ok", f"已配置 ({host} · {cfg.effective_model_name})"))
-    except Exception as exc:
-        results.append(CheckResult("credentials", "Realtime API 凭证", "error", str(exc)))
-
-    # 2. Optional independent LLM co-processor
-    if not cfg.llm_enabled:
-        results.append(CheckResult("llm", "独立 LLM 协处理器", "warn", "已关闭（仅使用 Realtime 主脑）"))
-    elif cfg.llm_config.is_configured:
-        llm_host = urlsplit(cfg.llm_endpoint).netloc or "自定义端点"
-        results.append(CheckResult("llm", "独立 LLM 协处理器", "ok", f"已配置 ({llm_host} · {cfg.llm_model})"))
-    else:
-        results.append(
-            CheckResult(
-                "llm",
-                "独立 LLM 协处理器",
-                "warn",
-                "未配置（可选，配置 LITEDIVE_LLM_BASE_URL / MODEL / API_KEY 可启用后台写作/写代码）",
+        host = urlsplit(cfg.endpoint).netloc or cfg.local_url
+        if not cfg.local_api_key:
+            results.append(
+                CheckResult(
+                    "credentials",
+                    "GPU 网关与 API Key",
+                    "error",
+                    f"网关已填 ({host})，但缺少专属 API Key（请在下方填入管理员发放的 LITEDIVE_API_KEY）",
+                )
             )
-        )
+        else:
+            masked = (
+                f"{cfg.local_api_key[:6]}...{cfg.local_api_key[-4:]}"
+                if len(cfg.local_api_key) > 12
+                else "***"
+            )
+            results.append(CheckResult("credentials", "GPU 网关与 API Key", "ok", f"已配置 ({host} · {masked})"))
+    except Exception as exc:
+        results.append(CheckResult("credentials", "GPU 网关与 API Key", "error", str(exc)))
+
+    # 2. Slow-brain writing/coding engine (auto-wired to the same gateway)
+    if not cfg.llm_enabled:
+        results.append(CheckResult("llm", "流式写作/代码引擎", "warn", "已关闭"))
+    elif cfg.llm_config.is_configured:
+        llm_host = urlsplit(cfg.llm_endpoint).netloc or "本地网关"
+        results.append(CheckResult("llm", "流式写作/代码引擎", "ok", f"已就绪 ({llm_host} · {cfg.llm_model})"))
+    else:
+        results.append(CheckResult("llm", "流式写作/代码引擎", "warn", "未配置网关地址"))
 
     # 3. Screen recording permission & native capture backend
     if sys.platform == "darwin":
@@ -211,16 +219,16 @@ def run_preflight_checks(cfg: Config) -> list[CheckResult]:
     # 6. Local OS TTS
     if sys.platform == "darwin":
         if shutil.which("say"):
-            results.append(CheckResult("tts", "本地语音播报", "ok", "macOS 原生 say 就绪（零费用）"))
+            results.append(CheckResult("tts", "语音播报", "ok", "macOS 原生 say 就绪"))
         else:
-            results.append(CheckResult("tts", "本地语音播报", "warn", "未找到 say，可切至云端语音"))
+            results.append(CheckResult("tts", "语音播报", "warn", "未找到系统 say，可在控制台关闭语音播报"))
     elif sys.platform == "win32":
         if shutil.which("powershell"):
-            results.append(CheckResult("tts", "本地语音播报", "ok", "Windows SAPI 就绪（零费用）"))
+            results.append(CheckResult("tts", "语音播报", "ok", "Windows 原生 SAPI 就绪"))
         else:
-            results.append(CheckResult("tts", "本地语音播报", "warn", "未找到 PowerShell，可切至云端语音"))
+            results.append(CheckResult("tts", "语音播报", "warn", "未找到 PowerShell，可在控制台关闭语音播报"))
     else:
-        results.append(CheckResult("tts", "本地语音播报", "warn", "当前平台建议使用云端语音"))
+        results.append(CheckResult("tts", "语音播报", "warn", "当前平台无原生 TTS，可在控制台关闭语音播报"))
 
     return results
 
@@ -333,7 +341,7 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
 
     title_lbl = QLabel("LiteDive 启动环境体检")
     title_lbl.setFont(QFont(font_family, 15, QFont.Weight.Bold))
-    sub_lbl = QLabel("自动检测 Realtime / LLM 凭证、系统权限、麦克风与本地语音，绿色即就绪。")
+    sub_lbl = QLabel("自动检测 GPU 网关地址、系统权限、麦克风与语音播报，绿色即就绪。")
     sub_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
     root_layout.addWidget(title_lbl)
     root_layout.addWidget(sub_lbl)
@@ -342,59 +350,55 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
     checks_container.setSpacing(8)
     root_layout.addLayout(checks_container)
 
-    # Quick .env credential card (generic Realtime + independent LLM)
+    # Quick .env gateway & API Key setup card
     env_card = QFrame()
     env_card.setObjectName("Card")
     env_lay = QVBoxLayout(env_card)
     env_lay.setContentsMargins(12, 10, 12, 10)
     env_lay.setSpacing(8)
-    env_title = QLabel("通用 API 凭证快速写入（保存到 .env）")
+    env_title = QLabel(f"网关与专属 API Key 配置（保存至 {env_path}）")
     env_title.setStyleSheet("font-weight: bold; font-size: 12px; color: #CBD5E1;")
+    env_title.setWordWrap(True)
     env_lay.addWidget(env_title)
 
     cfg0 = Config.load(root=root_dir)
 
-    rt_url_input = QLineEdit()
-    rt_url_input.setPlaceholderText("LITEDIVE_REALTIME_URL (wss://.../realtime)")
-    if cfg0.realtime_url:
-        rt_url_input.setText(cfg0.realtime_url)
+    local_url_input = QLineEdit()
+    local_url_input.setPlaceholderText("LITEDIVE_LOCAL_URL（例如 https://your-gateway:8443）")
+    if cfg0.local_url:
+        local_url_input.setText(cfg0.local_url)
 
-    rt_key_input = QLineEdit()
-    rt_key_input.setPlaceholderText("LITEDIVE_REALTIME_API_KEY (sk-...)")
-    rt_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-    if cfg0.api_key:
-        rt_key_input.setText(cfg0.api_key)
+    key_row = QHBoxLayout()
+    key_row.setSpacing(6)
+    local_key_input = QLineEdit()
+    local_key_input.setPlaceholderText("LITEDIVE_API_KEY（管理员在 /admin 看板发放的 ldk_... 密钥）")
+    local_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+    if cfg0.local_api_key:
+        local_key_input.setText(cfg0.local_api_key)
+    eye_btn = QPushButton("显示")
+    eye_btn.setFixedWidth(52)
 
-    rt_model_input = QLineEdit()
-    rt_model_input.setPlaceholderText("LITEDIVE_REALTIME_MODEL (可选，若 URL 已含 model= 可留空)")
-    if cfg0.model:
-        rt_model_input.setText(cfg0.model)
+    def _toggle_key_vis() -> None:
+        if local_key_input.echoMode() == QLineEdit.EchoMode.Password:
+            local_key_input.setEchoMode(QLineEdit.EchoMode.Normal)
+            eye_btn.setText("隐藏")
+        else:
+            local_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+            eye_btn.setText("显示")
 
-    llm_url_input = QLineEdit()
-    llm_url_input.setPlaceholderText("LITEDIVE_LLM_BASE_URL (可选，独立 OpenAI 兼容 https://.../v1)")
-    if cfg0.llm_base_url:
-        llm_url_input.setText(cfg0.llm_base_url)
-
-    llm_key_input = QLineEdit()
-    llm_key_input.setPlaceholderText("LITEDIVE_LLM_API_KEY (可选)")
-    llm_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-    if cfg0.llm_api_key:
-        llm_key_input.setText(cfg0.llm_api_key)
-
-    llm_model_input = QLineEdit()
-    llm_model_input.setPlaceholderText("LITEDIVE_LLM_MODEL (可选)")
-    if cfg0.llm_model:
-        llm_model_input.setText(cfg0.llm_model)
+    eye_btn.clicked.connect(_toggle_key_vis)
+    key_row.addWidget(local_key_input, 1)
+    key_row.addWidget(eye_btn)
 
     save_row = QHBoxLayout()
     save_hint = QLabel("")
     save_hint.setStyleSheet("color: #34D399; font-size: 11px;")
-    save_btn = QPushButton("保存到 .env 并重检")
+    save_btn = QPushButton("保存配置并重检")
     save_row.addWidget(save_hint, 1)
     save_row.addWidget(save_btn)
 
-    for w in (rt_url_input, rt_key_input, rt_model_input, llm_url_input, llm_key_input, llm_model_input):
-        env_lay.addWidget(w)
+    env_lay.addWidget(local_url_input)
+    env_lay.addLayout(key_row)
     env_lay.addLayout(save_row)
     root_layout.addWidget(env_card)
 
@@ -458,25 +462,20 @@ def show_doctor_dialog(*, root_dir: Path | None = None, allow_continue: bool = T
         dlg.adjustSize()
 
     def on_save_env() -> None:
+        url_val = local_url_input.text().strip()
+        key_val = local_key_input.text().strip()
         updates: dict[str, str] = {}
-        for k, widget in (
-            ("LITEDIVE_REALTIME_URL", rt_url_input),
-            ("LITEDIVE_REALTIME_API_KEY", rt_key_input),
-            ("LITEDIVE_REALTIME_MODEL", rt_model_input),
-            ("LITEDIVE_LLM_BASE_URL", llm_url_input),
-            ("LITEDIVE_LLM_API_KEY", llm_key_input),
-            ("LITEDIVE_LLM_MODEL", llm_model_input),
-        ):
-            val = widget.text().strip()
-            if val:
-                updates[k] = val
+        if url_val:
+            updates["LITEDIVE_LOCAL_URL"] = url_val
+        if key_val:
+            updates["LITEDIVE_API_KEY"] = key_val
         if not updates:
             save_hint.setStyleSheet("color: #F87171; font-size: 11px;")
-            save_hint.setText("请至少填写一项 API 配置")
+            save_hint.setText("请填写网关地址和专属 API Key")
             return
         save_dotenv_values(updates, env_path=env_path)
         save_hint.setStyleSheet("color: #34D399; font-size: 11px;")
-        save_hint.setText(f"已保存至 {env_path.name}")
+        save_hint.setText(f"已保存至 {env_path}")
         render_checks()
 
     def on_continue() -> None:

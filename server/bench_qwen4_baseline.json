@@ -1,0 +1,617 @@
+{
+  "base_url": "http://127.0.0.1:30000",
+  "model": "qwen4-35b-a3b",
+  "bench1": {
+    "cold_ttft_ms": 6813.89,
+    "fresh_1024_ttft_median_ms": 160.55,
+    "fresh_1024_first_line_median_ms": 203.23,
+    "fresh_1024_prompt_tokens": 2742,
+    "fresh_384_ttft_median_ms": 132.79,
+    "fresh_384_first_line_median_ms": 182.87,
+    "fresh_384_prompt_tokens": 2258,
+    "shm_file_url_supported": true,
+    "shm_ttft_median_ms": 158.11
+  },
+  "bench2": {
+    "unwarmed_ttft_median_ms": 165.1,
+    "prewarm_cost_median_ms": 162.56,
+    "prewarmed_ttft_median_ms": 127.79,
+    "prewarmed_first_line_median_ms": 169.92,
+    "ttft_reduction_pct": 22.6,
+    "static_reuse_ttft_median_ms": 129.15
+  },
+  "bench3": {
+    "o1_turns": [
+      {
+        "turn": 1,
+        "ttft_ms": 169.8,
+        "first_line_ms": 209.5,
+        "prompt_tokens": 2767
+      },
+      {
+        "turn": 2,
+        "ttft_ms": 175.7,
+        "first_line_ms": 214.2,
+        "prompt_tokens": 2804
+      },
+      {
+        "turn": 3,
+        "ttft_ms": 164.4,
+        "first_line_ms": 207.2,
+        "prompt_tokens": 2842
+      },
+      {
+        "turn": 4,
+        "ttft_ms": 162.3,
+        "first_line_ms": 200.7,
+        "prompt_tokens": 2880
+      },
+      {
+        "turn": 5,
+        "ttft_ms": 160.4,
+        "first_line_ms": 203.2,
+        "prompt_tokens": 2917
+      },
+      {
+        "turn": 6,
+        "ttft_ms": 164.8,
+        "first_line_ms": 203.1,
+        "prompt_tokens": 2955
+      },
+      {
+        "turn": 7,
+        "ttft_ms": 161.2,
+        "first_line_ms": 205.6,
+        "prompt_tokens": 2992
+      },
+      {
+        "turn": 8,
+        "ttft_ms": 165.1,
+        "first_line_ms": 208.7,
+        "prompt_tokens": 3031
+      },
+      {
+        "turn": 9,
+        "ttft_ms": 163.3,
+        "first_line_ms": 201.3,
+        "prompt_tokens": 3069
+      },
+      {
+        "turn": 10,
+        "ttft_ms": 180.0,
+        "first_line_ms": 222.9,
+        "prompt_tokens": 3107
+      },
+      {
+        "turn": 11,
+        "ttft_ms": 165.2,
+        "first_line_ms": 203.0,
+        "prompt_tokens": 3146
+      },
+      {
+        "turn": 12,
+        "ttft_ms": 162.1,
+        "first_line_ms": 205.9,
+        "prompt_tokens": 3184
+      },
+      {
+        "turn": 13,
+        "ttft_ms": 163.3,
+        "first_line_ms": 206.1,
+        "prompt_tokens": 3224
+      },
+      {
+        "turn": 14,
+        "ttft_ms": 178.2,
+        "first_line_ms": 216.8,
+        "prompt_tokens": 3263
+      },
+      {
+        "turn": 15,
+        "ttft_ms": 170.1,
+        "first_line_ms": 212.7,
+        "prompt_tokens": 3301
+      },
+      {
+        "turn": 16,
+        "ttft_ms": 173.6,
+        "first_line_ms": 211.6,
+        "prompt_tokens": 3340
+      },
+      {
+        "turn": 17,
+        "ttft_ms": 171.2,
+        "first_line_ms": 213.9,
+        "prompt_tokens": 3378
+      },
+      {
+        "turn": 18,
+        "ttft_ms": 168.6,
+        "first_line_ms": 212.1,
+        "prompt_tokens": 3418
+      },
+      {
+        "turn": 19,
+        "ttft_ms": 270.6,
+        "first_line_ms": 307.9,
+        "prompt_tokens": 3457
+      },
+      {
+        "turn": 20,
+        "ttft_ms": 167.2,
+        "first_line_ms": 211.4,
+        "prompt_tokens": 3495
+      }
+    ],
+    "o1_early_median_ms": 163.35,
+    "o1_late_median_ms": 171.2,
+    "o1_drift_pct": 4.8,
+    "naive_multi_image": [
+      {
+        "images": 1,
+        "ttft_ms": 165.6,
+        "prompt_tokens": 2770
+      },
+      {
+        "images": 2,
+        "ttft_ms": 196.2,
+        "prompt_tokens": 3448
+      },
+      {
+        "images": 3,
+        "ttft_ms": 5809.9,
+        "prompt_tokens": 4126
+      },
+      {
+        "images": 4,
+        "ttft_ms": 235.1,
+        "prompt_tokens": 4804
+      },
+      {
+        "images": 5,
+        "ttft_ms": 254.6,
+        "prompt_tokens": 5482
+      }
+    ]
+  },
+  "bench4": {
+    "grid_on": {
+      "exact_hits": 10,
+      "snap10_hits": 11,
+      "total": 12,
+      "dsl_valid": 12,
+      "mean_err_px": 29.54,
+      "median_err_px": 14.82,
+      "details": [
+        {
+          "target": "modal_close_x",
+          "pred": [
+            948,
+            203
+          ],
+          "raw": "c 948 203",
+          "gt_box": [
+            939,
+            184,
+            963,
+            222
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 3.2
+        },
+        {
+          "target": "export_pdf",
+          "pred": [
+            831,
+            116
+          ],
+          "raw": "c 831 116",
+          "gt_box": [
+            793,
+            91,
+            871,
+            138
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 1.6
+        },
+        {
+          "target": "primary_save",
+          "pred": [
+            899,
+            443
+          ],
+          "raw": "c 899 443",
+          "gt_box": [
+            852,
+            600,
+            957,
+            653
+          ],
+          "hit": false,
+          "hit_snap10": false,
+          "err_px": 117.6
+        },
+        {
+          "target": "email_input",
+          "pred": [
+            800,
+            308
+          ],
+          "raw": "c 800 308",
+          "gt_box": [
+            648,
+            284,
+            957,
+            334
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 2.9
+        },
+        {
+          "target": "sidebar_settings",
+          "pred": [
+            50,
+            470
+          ],
+          "raw": "c 50 470",
+          "gt_box": [
+            14,
+            444,
+            170,
+            497
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 42.8
+        },
+        {
+          "target": "table_wangwu_status",
+          "pred": [
+            490,
+            425
+          ],
+          "raw": "c 490 425",
+          "gt_box": [
+            479,
+            397,
+            592,
+            456
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 46.3
+        },
+        {
+          "target": "next_page",
+          "pred": [
+            548,
+            558
+          ],
+          "raw": "c 548 558",
+          "gt_box": [
+            514,
+            538,
+            582,
+            581
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 0.9
+        },
+        {
+          "target": "agree_checkbox",
+          "pred": [
+            655,
+            530
+          ],
+          "raw": "c 655 530",
+          "gt_box": [
+            648,
+            512,
+            796,
+            547
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 68.8
+        },
+        {
+          "target": "top_search",
+          "pred": [
+            450,
+            35
+          ],
+          "raw": "c 450 35",
+          "gt_box": [
+            332,
+            12,
+            645,
+            56
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 39.2
+        },
+        {
+          "target": "tab_finance",
+          "pred": [
+            450,
+            118
+          ],
+          "raw": "c 450 118",
+          "gt_box": [
+            414,
+            91,
+            508,
+            138
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 11.5
+        },
+        {
+          "target": "cancel_btn",
+          "pred": [
+            798,
+            625
+          ],
+          "raw": "c 798 625",
+          "gt_box": [
+            758,
+            600,
+            836,
+            653
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 1.5
+        },
+        {
+          "target": "bell_icon",
+          "pred": [
+            910,
+            35
+          ],
+          "raw": "c 910 35",
+          "gt_box": [
+            914,
+            12,
+            941,
+            56
+          ],
+          "hit": false,
+          "hit_snap10": true,
+          "err_px": 18.2
+        }
+      ]
+    },
+    "grid_off": {
+      "exact_hits": 11,
+      "snap10_hits": 11,
+      "total": 12,
+      "dsl_valid": 12,
+      "mean_err_px": 20.38,
+      "median_err_px": 3.41,
+      "details": [
+        {
+          "target": "modal_close_x",
+          "pred": [
+            950,
+            200
+          ],
+          "raw": "c 950 200",
+          "gt_box": [
+            939,
+            184,
+            963,
+            222
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 2.3
+        },
+        {
+          "target": "export_pdf",
+          "pred": [
+            829,
+            118
+          ],
+          "raw": "c 829 118",
+          "gt_box": [
+            793,
+            91,
+            871,
+            138
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 4.0
+        },
+        {
+          "target": "primary_save",
+          "pred": [
+            903,
+            626
+          ],
+          "raw": "c 903 626",
+          "gt_box": [
+            852,
+            600,
+            957,
+            653
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 1.4
+        },
+        {
+          "target": "email_input",
+          "pred": [
+            800,
+            310
+          ],
+          "raw": "c 800 310",
+          "gt_box": [
+            648,
+            284,
+            957,
+            334
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 2.8
+        },
+        {
+          "target": "sidebar_settings",
+          "pred": [
+            50,
+            475
+          ],
+          "raw": "c 50 475",
+          "gt_box": [
+            14,
+            444,
+            170,
+            497
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 42.9
+        },
+        {
+          "target": "table_wangwu_status",
+          "pred": [
+            498,
+            428
+          ],
+          "raw": "c 498 428",
+          "gt_box": [
+            479,
+            397,
+            592,
+            456
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 38.1
+        },
+        {
+          "target": "next_page",
+          "pred": [
+            547,
+            558
+          ],
+          "raw": "c 547 558",
+          "gt_box": [
+            514,
+            538,
+            582,
+            581
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 1.2
+        },
+        {
+          "target": "agree_checkbox",
+          "pred": [
+            658,
+            360
+          ],
+          "raw": "c 658 360",
+          "gt_box": [
+            648,
+            512,
+            796,
+            547
+          ],
+          "hit": false,
+          "hit_snap10": false,
+          "err_px": 126.9
+        },
+        {
+          "target": "top_search",
+          "pred": [
+            500,
+            35
+          ],
+          "raw": "c 500 35",
+          "gt_box": [
+            332,
+            12,
+            645,
+            56
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 12.0
+        },
+        {
+          "target": "tab_finance",
+          "pred": [
+            452,
+            118
+          ],
+          "raw": "c 452 118",
+          "gt_box": [
+            414,
+            91,
+            508,
+            138
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 9.5
+        },
+        {
+          "target": "cancel_btn",
+          "pred": [
+            797,
+            625
+          ],
+          "raw": "c 797 625",
+          "gt_box": [
+            758,
+            600,
+            836,
+            653
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 1.0
+        },
+        {
+          "target": "bell_icon",
+          "pred": [
+            930,
+            35
+          ],
+          "raw": "c 930 35",
+          "gt_box": [
+            914,
+            12,
+            941,
+            56
+          ],
+          "hit": true,
+          "hit_snap10": true,
+          "err_px": 2.4
+        }
+      ]
+    }
+  },
+  "bench5": {
+    "slow_ttft_ms": 61.0,
+    "slow_decode_tps": 198.6,
+    "slow_tokens": 512,
+    "fast_during_slow_ttft_ms": 386.14,
+    "fast_during_slow_first_line_ms": 447.68,
+    "fast_4way_ttft_median_ms": 597.62,
+    "fast_4way_ttft_max_ms": 598.02,
+    "fast_4way_first_line_max_ms": 722.31
+  }
+}

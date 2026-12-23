@@ -1,0 +1,121 @@
+name: Build & Release Desktop Apps
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag name if publishing manually (leave empty to build artifacts only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (Apple Silicon .dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build LiteDive.app & LiteDive.dmg
+        run: |
+          chmod +x packaging/build_mac.sh
+          bash packaging/build_mac.sh
+          mv dist/LiteDive.dmg dist/LiteDive-macOS-arm64.dmg
+          ls -lh dist/LiteDive-macOS-arm64.dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: litedive-macos-arm64
+          path: dist/LiteDive-macOS-arm64.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64 Installer & Portable Zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build LiteDive.exe & Windows Installer
+        shell: pwsh
+        run: |
+          $innoDir = "C:\Program Files (x86)\Inno Setup 6"
+          if (Test-Path $innoDir) {
+            $env:PATH = "$innoDir;$env:PATH"
+          }
+          powershell -ExecutionPolicy Bypass -File packaging/build_win.ps1
+          Compress-Archive -Path "dist\LiteDive\*" -DestinationPath "dist\LiteDive-Windows-x64-portable.zip" -Force
+          if (Test-Path "dist\LiteDive-Setup.exe") {
+            Move-Item -Force "dist\LiteDive-Setup.exe" "dist\LiteDive-Windows-x64-Setup.exe"
+          }
+          Get-ChildItem dist\LiteDive-Windows-* | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: litedive-windows-x64
+          path: |
+            dist/LiteDive-Windows-x64-Setup.exe
+            dist/LiteDive-Windows-x64-portable.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh release-assets/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## LiteDive 跨平台独立客户端下载
+
+            - **macOS (Apple Silicon)**：`LiteDive-macOS-arm64.dmg`（拖入「应用程序」后首次打开若提示未签名，在终端执行一次 `xattr -cr /Applications/LiteDive.app` 即可）
+            - **Windows (x64)**：`LiteDive-Windows-x64-Setup.exe`（安装包）或 `LiteDive-Windows-x64-portable.zip`（免安装绿色版）
+
+            ### 首次使用
+            1. 双击启动后自动弹出环境体检与配置窗，填入服务端网关地址（`LITEDIVE_LOCAL_URL`）与管理员发放的 API Key（`LITEDIVE_API_KEY`）。
+            2. macOS 需在「系统设置 → 隐私与安全性」为 `LiteDive` 开启 **屏幕录制**、**辅助功能**、**麦克风** 权限后重启应用。

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="20" y1="12" x2="236" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#152038" />
+      <stop offset="55%" stop-color="#0C1324" />
+      <stop offset="100%" stop-color="#080D1A" />
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="12" x2="240" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.34" />
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.24" />
+    </linearGradient>
+    <linearGradient id="mark" x1="56" y1="62" x2="206" y2="194" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <!-- macOS-style obsidian squircle tile -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)" stroke="url(#rim)" stroke-width="2" />
+  <!-- B1 Geometric Slanted LD Monogram -->
+  <g fill="url(#mark)">
+    <!-- Forward-slanted L -->
+    <path d="M 80 62 L 106 62 L 84 168 L 122 168 L 116.6 194 L 52.6 194 Z" />
+    <!-- Semicircular D with parallel diagonal stencil cuts -->
+    <path d="M 120 62 L 140 62 A 66 66 0 0 1 140 194 L 130.6 194 L 136 168 L 140 168 A 40 40 0 0 0 140 88 L 114.6 88 Z" />
+    <!-- Optical focal dot -->
+    <circle cx="134" cy="128" r="15.5" />
+  </g>
+</svg>

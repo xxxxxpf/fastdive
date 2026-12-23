@@ -99,6 +99,26 @@ _KEY_ALIASES: dict[str, str] = {
     "bksp": "backspace",
     "spacebar": "space",
     "ins": "insert",
+    "minus": "-",
+    "dash": "-",
+    "hyphen": "-",
+    "equal": "=",
+    "equals": "=",
+    "plus": "=",
+    "comma": ",",
+    "period": ".",
+    "dot": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "semicolon": ";",
+    "quote": "'",
+    "apostrophe": "'",
+    "bracketleft": "[",
+    "lbracket": "[",
+    "bracketright": "]",
+    "rbracket": "]",
+    "backtick": "`",
+    "grave": "`",
 }
 
 _INLINE_NEXT_OPS = frozenset(
@@ -112,10 +132,14 @@ _INLINE_NEXT_OPS = frozenset(
 
 
 def _normalize_key_chord(raw: str) -> str:
-    """Normalize key aliases (e.g. arrowup -> up, pgdn -> pagedown) and collapse spaces around '+'."""
+    """Normalize key aliases (e.g. arrowup -> up, cmd+minus -> cmd+-) and collapse spaces around '+'."""
     compact = re.sub(r"\s*\+\s*", "+", _unquote(raw).strip().lower()).replace(" ", "")
     if not compact:
         return ""
+    if compact == "+":
+        return "="
+    if compact.endswith("++"):
+        compact = compact[:-1] + "plus"
     parts = [_KEY_ALIASES.get(p, p) for p in compact.split("+") if p]
     return "+".join(parts)
 

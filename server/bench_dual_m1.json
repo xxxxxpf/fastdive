@@ -1,0 +1,117 @@
+{
+  "bench_a_asr_latency": {
+    "1.0s_sil": {
+      "openai_median_ms": 55.2,
+      "openai_min_ms": 53.5,
+      "generate_hotword_median_ms": 52.6,
+      "generate_hotword_min_ms": 50.6
+    },
+    "1.0s": {
+      "openai_median_ms": 53.0,
+      "openai_min_ms": 52.7,
+      "generate_hotword_median_ms": 52.4,
+      "generate_hotword_min_ms": 50.5
+    },
+    "1.5s": {
+      "openai_median_ms": 52.6,
+      "openai_min_ms": 51.6,
+      "generate_hotword_median_ms": 52.0,
+      "generate_hotword_min_ms": 49.4
+    },
+    "2.0s": {
+      "openai_median_ms": 53.0,
+      "openai_min_ms": 49.8,
+      "generate_hotword_median_ms": 51.7,
+      "generate_hotword_min_ms": 50.6
+    },
+    "3.5s": {
+      "openai_median_ms": 51.8,
+      "openai_min_ms": 50.6,
+      "generate_hotword_median_ms": 52.8,
+      "generate_hotword_min_ms": 50.8
+    },
+    "6.0s": {
+      "openai_median_ms": 52.8,
+      "openai_min_ms": 52.2,
+      "generate_hotword_median_ms": 53.2,
+      "generate_hotword_min_ms": 50.0
+    }
+  },
+  "bench_b_asr_concurrency": {
+    "1": {
+      "median_ms": 54.0,
+      "max_ms": 54.0,
+      "wall_ms": 54.5
+    },
+    "4": {
+      "median_ms": 545.0,
+      "max_ms": 545.6,
+      "wall_ms": 547.3
+    },
+    "8": {
+      "median_ms": 145.4,
+      "max_ms": 146.6,
+      "wall_ms": 147.6
+    }
+  },
+  "bench_e_page_align": {
+    "unaligned_0tok": {
+      "ttft_median_ms": 117.6,
+      "first_line_median_ms": 161.5,
+      "cached_tokens": 2688,
+      "prompt_tokens": 2760,
+      "uncached_tokens": 72,
+      "all_ttfts": [
+        117.7,
+        117.1,
+        119.2,
+        117.4
+      ]
+    },
+    "anchor_12tok": {
+      "ttft_median_ms": 119.9,
+      "first_line_median_ms": 164.5,
+      "cached_tokens": 2752,
+      "prompt_tokens": 2786,
+      "uncached_tokens": 34,
+      "all_ttfts": [
+        116.5,
+        121.0,
+        119.4,
+        120.4
+      ]
+    },
+    "anchor_48tok": {
+      "ttft_median_ms": 127.6,
+      "first_line_median_ms": 171.8,
+      "cached_tokens": 2752,
+      "prompt_tokens": 2831,
+      "uncached_tokens": 79,
+      "all_ttfts": [
+        127.0,
+        122.9,
+        128.1,
+        129.1
+      ]
+    }
+  },
+  "bench_d_skydive_ptt_e2e": {
+    "total_first_line_median_ms": 229.2,
+    "asr_median_ms": 56.0,
+    "qwen4_ttft_median_ms": 127.6,
+    "qwen4_first_line_median_ms": 171.8,
+    "all_totals_ms": [
+      238.3,
+      229.2,
+      223.1,
+      229.5,
+      219.3
+    ]
+  },
+  "bench_c_dual_interference": {
+    "qwen4_ttft_under_asr_storm_ms": 126.4,
+    "qwen4_first_line_under_asr_storm_ms": 171.8,
+    "asr_storm_median_ms": 183.9,
+    "asr_storm_max_ms": 258.2
+  }
+}

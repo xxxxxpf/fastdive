@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import numpy as np
+
 THUMB_SIZE = (640, 400)
 _LEGACY_THUMB_SIZE = (96, 60)
 
@@ -225,16 +227,17 @@ _MAC_SCK_HANDLER_CLS: Any = None
 
 
 def _get_mac_sck_handler_cls() -> Any:
-    """Create and cache the PyObjC SCStreamOutput + SCStreamDelegate handler class once per process."""
+    """Create and cache the PyObjC SCStreamOutput + SCStreamDelegate handler class once per process.
+
+    Zero-copy callback: stores only the latest CMSampleBuffer reference (<0.02ms, 0% CPU while idle
+    or playing video) and defers pixel lock + resize/color conversion until grab/grab_thumb is called.
+    """
     global _MAC_SCK_HANDLER_CLS
     if _MAC_SCK_HANDLER_CLS is not None:
         return _MAC_SCK_HANDLER_CLS
 
     import CoreMedia
-    import cv2
-    import numpy as np
     import objc
-    import Quartz
     from Foundation import NSObject
     from ScreenCaptureKit import SCStreamOutputTypeScreen
 
@@ -247,7 +250,9 @@ def _get_mac_sck_handler_cls() -> Any:
             if self is None:
                 return None
             self.lock = threading.Lock()
+            self.latest_sample = None
             self.latest_bgr = None
+            self.latest_bgr_seq = -1
             self.seq = 0
             self.stopped = False
             self.last_error = None
@@ -260,28 +265,10 @@ def _get_mac_sck_handler_cls() -> Any:
             with objc.autorelease_pool():
                 if not CoreMedia.CMSampleBufferDataIsReady(sample_buf):
                     return
-                pb = CoreMedia.CMSampleBufferGetImageBuffer(sample_buf)
-                if pb is None:
+                if CoreMedia.CMSampleBufferGetImageBuffer(sample_buf) is None:
                     return
-                Quartz.CVPixelBufferLockBaseAddress(pb, Quartz.kCVPixelBufferLock_ReadOnly)
-                try:
-                    addr = Quartz.CVPixelBufferGetBaseAddress(pb)
-                    w = int(Quartz.CVPixelBufferGetWidth(pb))
-                    h = int(Quartz.CVPixelBufferGetHeight(pb))
-                    bpr = int(Quartz.CVPixelBufferGetBytesPerRow(pb))
-                    if not addr or w <= 0 or h <= 0 or bpr < w * 4:
-                        return
-                    if hasattr(addr, "as_buffer"):
-                        buf = addr.as_buffer(h * bpr)
-                    else:
-                        buf = (ctypes.c_char * (h * bpr)).from_address(int(addr))
-                    bgra = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpr // 4, 4))[:, :w, :]
-                    bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
-                finally:
-                    Quartz.CVPixelBufferUnlockBaseAddress(pb, Quartz.kCVPixelBufferLock_ReadOnly)
-
                 with self.lock:
-                    self.latest_bgr = bgr
+                    self.latest_sample = sample_buf
                     self.seq += 1
                 self.first_ev.set()
 
@@ -295,11 +282,11 @@ def _get_mac_sck_handler_cls() -> Any:
 
 
 class _MacSCKBackend:
-    """macOS native GPU capture via ScreenCaptureKit (SCStream, 0 CPU when static, <0.01ms read)."""
+    """macOS native GPU capture via ScreenCaptureKit (lazy zero-copy decode, 0% CPU when idle)."""
 
     name = "ScreenCaptureKit"
 
-    def __init__(self, target_fps: int = 60):
+    def __init__(self, target_fps: int = 30):
         self._target_fps = max(10, min(60, int(target_fps)))
         self._lock = threading.Lock()
         self._displays: list[tuple[dict[str, Any], Any]] = []
@@ -385,11 +372,19 @@ class _MacSCKBackend:
 
     def _stop_stream_locked(self) -> None:
         stream = self._stream
+        handler = self._handler
         self._stream = None
         self._handler = None
         self._filter = None
         self._config = None
         self._active_display_id = None
+        if handler is not None:
+            try:
+                with handler.lock:
+                    handler.latest_sample = None
+                    handler.latest_bgr = None
+            except Exception:
+                pass
         if stream is None:
             return
         try:
@@ -437,7 +432,7 @@ class _MacSCKBackend:
             cfg.setHeight_(max(1, int(meta["height"])))
             cfg.setMinimumFrameInterval_(CoreMedia.CMTimeMake(1, self._target_fps))
             cfg.setPixelFormat_(Quartz.kCVPixelFormatType_32BGRA)
-            cfg.setQueueDepth_(3)
+            cfg.setQueueDepth_(5)
             cfg.setShowsCursor_(False)
 
             stream = SCStream.alloc().initWithFilter_configuration_delegate_(flt, cfg, handler)
@@ -468,7 +463,7 @@ class _MacSCKBackend:
             self._active_display_id = did
             return handler
 
-    def grab_bgr(self, monitor_index: int) -> tuple[Any, dict[str, Any], int]:
+    def _acquire_handler_and_meta(self, monitor_index: int) -> tuple[Any, dict[str, Any]]:
         with self._lock:
             if self._closed:
                 raise RuntimeError("ScreenCaptureKit 采集后端已关闭。")
@@ -487,13 +482,71 @@ class _MacSCKBackend:
                 handler = self._ensure_stream_locked(meta, disp)
             if not handler.first_ev.wait(3.0):
                 raise RuntimeError("ScreenCaptureKit 未收到屏幕帧，请检查屏幕录制权限。")
+        return handler, dict(meta)
 
+    def latest_seq_hint(self, monitor_index: int) -> tuple[int, int] | None:
+        """Fast O(1) sequence check without locking the GPU pixel buffer."""
+        with self._lock:
+            if self._closed or self._handler is None or self._handler.stopped or not self._displays:
+                return None
+            idx = monitor_index if 1 <= monitor_index <= len(self._displays) else 1
+            meta, _disp = self._displays[idx - 1]
+            if int(meta["display_id"]) != self._active_display_id:
+                return None
+            handler = self._handler
         with handler.lock:
-            bgr = handler.latest_bgr
-            seq = int(handler.seq)
-        if bgr is None:
-            raise RuntimeError("ScreenCaptureKit 缓冲为空。")
-        return bgr, dict(meta), seq
+            if handler.latest_sample is None:
+                return None
+            return int(meta["index"]), int(handler.seq)
+
+    def with_latest_bgra(self, monitor_index: int, fn: Any) -> Any:
+        """Lock latest GPU CVPixelBuffer once and run `fn(bgra_view, meta, seq)` with zero full-frame copy."""
+        import CoreMedia
+        import numpy as np
+        import objc
+        import Quartz
+
+        handler, meta = self._acquire_handler_and_meta(monitor_index)
+        with objc.autorelease_pool():
+            with handler.lock:
+                sample_buf = handler.latest_sample
+                seq = int(handler.seq)
+            if sample_buf is None:
+                raise RuntimeError("ScreenCaptureKit 缓冲为空。")
+            pb = CoreMedia.CMSampleBufferGetImageBuffer(sample_buf)
+            if pb is None:
+                raise RuntimeError("ScreenCaptureKit 帧图像为空。")
+            Quartz.CVPixelBufferLockBaseAddress(pb, Quartz.kCVPixelBufferLock_ReadOnly)
+            try:
+                addr = Quartz.CVPixelBufferGetBaseAddress(pb)
+                w = int(Quartz.CVPixelBufferGetWidth(pb))
+                h = int(Quartz.CVPixelBufferGetHeight(pb))
+                bpr = int(Quartz.CVPixelBufferGetBytesPerRow(pb))
+                if not addr or w <= 0 or h <= 0 or bpr < w * 4:
+                    raise RuntimeError("ScreenCaptureKit 像素缓冲无效。")
+                if hasattr(addr, "as_buffer"):
+                    buf = addr.as_buffer(h * bpr)
+                else:
+                    buf = (ctypes.c_char * (h * bpr)).from_address(int(addr))
+                bgra = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpr // 4, 4))[:, :w, :]
+                return fn(bgra, meta, seq)
+            finally:
+                Quartz.CVPixelBufferUnlockBaseAddress(pb, Quartz.kCVPixelBufferLock_ReadOnly)
+
+    def grab_bgr(self, monitor_index: int) -> tuple[Any, dict[str, Any], int]:
+        handler, meta = self._acquire_handler_and_meta(monitor_index)
+        with handler.lock:
+            if handler.latest_bgr is not None and handler.latest_bgr_seq == handler.seq:
+                return handler.latest_bgr, meta, int(handler.seq)
+
+        def _convert(bgra, m, seq):
+            bgr = np.ascontiguousarray(bgra[:, :, :3])
+            with handler.lock:
+                handler.latest_bgr = bgr
+                handler.latest_bgr_seq = seq
+            return bgr, m, seq
+
+        return self.with_latest_bgra(monitor_index, _convert)
 
     def close(self) -> None:
         with self._lock:
@@ -854,15 +907,25 @@ class NativeScreen:
         tag = self.monitor_tag()
         return new_idx, total, f"已切换到 {new_idx}/{total} 号屏 {tag}".strip()
 
-    def _compute_or_get_thumb(self, bgr: Any, mon_idx: int, seq: int) -> bytes:
+    def _compute_or_get_thumb(self, img: Any, mon_idx: int, seq: int, *, is_bgra: bool = False) -> bytes:
         with self._thumb_lock:
             if self._thumb_cache is not None and self._thumb_seq == seq and self._thumb_mon == mon_idx:
                 return self._thumb_cache
-        import cv2
-
-        # Resize first with INTER_LINEAR (~0.11ms for 640x400 vs ~5ms for 96x60 gray+INTER_AREA)
-        small = cv2.resize(bgr, THUMB_SIZE, interpolation=cv2.INTER_LINEAR)
-        thumb = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).tobytes()
+        # Pure-NumPy strided subsample (~0.1ms on Retina 3024x1964 without copying full frame)
+        h, w = img.shape[:2]
+        ys = np.linspace(0, max(0, h - 1), THUMB_SIZE[1], dtype=np.intp)
+        xs = np.linspace(0, max(0, w - 1), THUMB_SIZE[0], dtype=np.intp)
+        patch = img[np.ix_(ys, xs)]
+        # Rec.601 luma from BGR/BGRA channels: (29*B + 150*G + 77*R) >> 8
+        gray = (
+            (
+                patch[:, :, 0].astype(np.uint16) * 29
+                + patch[:, :, 1].astype(np.uint16) * 150
+                + patch[:, :, 2].astype(np.uint16) * 77
+            )
+            >> 8
+        ).astype(np.uint8)
+        thumb = gray.tobytes()
         with self._thumb_lock:
             self._thumb_cache = thumb
             self._thumb_seq = seq
@@ -870,113 +933,189 @@ class NativeScreen:
         return thumb
 
     @staticmethod
-    def _overlay_ruler_cv2(
-        bgr,
+    def _array_to_resized_rgb_pil(
+        arr: Any,
+        tw: int,
+        th: int,
+        *,
+        is_bgra: bool = False,
+        upscale: bool = False,
+    ) -> Any:
+        """Convert BGR/BGRA numpy buffer to resized RGB PIL.Image with fast pre-striding."""
+        from PIL import Image
+
+        h, w = arr.shape[:2]
+        src = arr
+        # Fast 2x integer pre-stride on HiDPI/Retina displays when downscaling >=2x
+        if not upscale and w >= tw * 2 and h >= th * 2:
+            src = src[::2, ::2, :]
+            h, w = src.shape[:2]
+
+        if is_bgra:
+            if src.ndim == 3 and src.shape[2] == 4 and src.flags["C_CONTIGUOUS"]:
+                img = Image.frombuffer("RGB", (w, h), src, "raw", "BGRX", 0, 1)
+            else:
+                rgb_arr = np.ascontiguousarray(src[:, :, 2::-1])
+                img = Image.fromarray(rgb_arr, mode="RGB")
+        else:
+            if src.ndim == 3 and src.shape[2] == 3 and src.flags["C_CONTIGUOUS"]:
+                img = Image.frombuffer("RGB", (w, h), src, "raw", "BGR", 0, 1)
+            else:
+                rgb_arr = np.ascontiguousarray(src[:, :, ::-1])
+                img = Image.fromarray(rgb_arr, mode="RGB")
+
+        if w == tw and h == th:
+            return img.copy()
+        if upscale:
+            return img.resize((tw, th), resample=Image.Resampling.BICUBIC)
+        return img.resize((tw, th), resample=Image.Resampling.BILINEAR, reducing_gap=2.0)
+
+    @staticmethod
+    def _overlay_ruler_pil(
+        rgb_img: Any,
         x0_norm: int = 0,
         y0_norm: int = 0,
         x1_norm: int = 1000,
         y1_norm: int = 1000,
         step_norm: int = 100,
-    ) -> None:
+    ) -> Any:
         """Draw a subtle global 0..1000 coordinate ruler (works for both full-screen and 3x zoom)."""
-        import cv2
+        from PIL import Image, ImageDraw
 
-        h, w = bgr.shape[:2]
+        w, h = rgb_img.size
         span_x = max(1, x1_norm - x0_norm)
         span_y = max(1, y1_norm - y0_norm)
-        overlay = bgr.copy()
-        line_color = (0, 220, 255)
+        overlay = rgb_img.copy()
+        draw_ov = ImageDraw.Draw(overlay)
+        line_color = (255, 220, 0)  # RGB yellow-cyan highlight matching original BGR (0,220,255)
 
         first_x = ((x0_norm // step_norm) + 1) * step_norm
         first_y = ((y0_norm // step_norm) + 1) * step_norm
         for gx in range(first_x, x1_norm, step_norm):
             x = round(w * (gx - x0_norm) / span_x)
-            cv2.line(overlay, (x, 0), (x, h), line_color, 1)
+            draw_ov.line([(x, 0), (x, h)], fill=line_color, width=1)
         for gy in range(first_y, y1_norm, step_norm):
             y = round(h * (gy - y0_norm) / span_y)
-            cv2.line(overlay, (0, y), (w, y), line_color, 1)
-        cv2.addWeighted(overlay, 0.16, bgr, 0.84, 0, dst=bgr)
+            draw_ov.line([(0, y), (w, y)], fill=line_color, width=1)
+        blended = Image.blend(rgb_img, overlay, alpha=0.16)
 
+        draw = ImageDraw.Draw(blended)
+        text_color = (255, 240, 0)
         for gx in range(first_x, x1_norm, step_norm):
             x = round(w * (gx - x0_norm) / span_x)
-            label = str(gx)
-            cv2.putText(bgr, label, (x + 2, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 0, 0), 2, cv2.LINE_AA)
-            cv2.putText(bgr, label, (x + 2, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 240, 255), 1, cv2.LINE_AA)
+            draw.text((x + 2, 2), str(gx), fill=text_color, stroke_width=1, stroke_fill=(0, 0, 0))
         for gy in range(first_y, y1_norm, step_norm):
             y = round(h * (gy - y0_norm) / span_y)
             label = str(gy)
-            # Place Y-axis labels on the right edge so they never occlude left-edge
-            # Excel row numbers, IDE line numbers, or sidebar icons.
-            (tw, _th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+            bbox = draw.textbbox((0, 0), label)
+            tw = max(12, bbox[2] - bbox[0])
             lx = max(2, w - tw - 4)
-            cv2.putText(bgr, label, (lx, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 0, 0), 2, cv2.LINE_AA)
-            cv2.putText(bgr, label, (lx, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 240, 255), 1, cv2.LINE_AA)
+            draw.text((lx, max(0, y - 12)), label, fill=text_color, stroke_width=1, stroke_fill=(0, 0, 0))
+        return blended
 
     @staticmethod
-    def _overlay_marker_cv2(
-        bgr,
+    def _overlay_marker_pil(
+        rgb_img: Any,
         marker: tuple[int, int] | None,
         x0_norm: int = 0,
         y0_norm: int = 0,
         x1_norm: int = 1000,
         y1_norm: int = 1000,
     ) -> None:
-        """Draw a crisp red crosshair where the previous click landed (closed-loop visual echo)."""
+        """Draw a crisp ring-free 2px small red crosshair (17x17px, survives JPEG 4:2:0 & 32px ViT patches)."""
         if marker is None:
             return
         mx, my = marker
         if not (x0_norm <= mx <= x1_norm and y0_norm <= my <= y1_norm):
             return
-        import cv2
+        from PIL import ImageDraw
 
-        h, w = bgr.shape[:2]
+        w, h = rgb_img.size
         px = round(w * (mx - x0_norm) / max(1, x1_norm - x0_norm))
         py = round(h * (my - y0_norm) / max(1, y1_norm - y0_norm))
-        cv2.circle(bgr, (px, py), 9, (0, 0, 255), 2, cv2.LINE_AA)
-        cv2.line(bgr, (px - 14, py), (px + 14, py), (0, 0, 255), 1, cv2.LINE_AA)
-        cv2.line(bgr, (px, py - 14), (px, py + 14), (0, 0, 255), 1, cv2.LINE_AA)
+        arm = 8
+        col = (255, 0, 0)
+        draw = ImageDraw.Draw(rgb_img)
+        draw.line([(px - arm, py), (px + arm, py)], fill=col, width=2)
+        draw.line([(px, py - arm), (px, py + arm)], fill=col, width=2)
 
-    def _encode_cv2(self, bgr) -> bytes:
-        import cv2
+    @staticmethod
+    def _align32(val: int, min_val: int = 32) -> int:
+        """Align pixel dimension to nearest multiple of 32 for Qwen4 32x32 visual patch merge."""
+        return max(min_val, int(round(val / 32.0)) * 32)
 
-        jpeg = b""
-        for quality in (65, 55, 45, 35):
-            ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
-            if ok:
-                jpeg = buf.tobytes()
-                if len(jpeg) <= self.max_bytes:
-                    break
-        return jpeg
+    def _encode_pil(self, rgb_img: Any) -> bytes:
+        import io
+
+        buf = io.BytesIO()
+        rgb_img.save(buf, format="JPEG", quality=68)
+        jpeg = buf.getvalue()
+        if len(jpeg) <= self.max_bytes:
+            return jpeg
+        buf2 = io.BytesIO()
+        rgb_img.save(buf2, format="JPEG", quality=48)
+        return buf2.getvalue() or jpeg
 
     def grab_thumb(self) -> bytes:
-        """Ultra-fast 96x60 grayscale thumbnail (seq-cached: ~0.002ms when static, ~1.5ms when changed)."""
+        """Ultra-fast grayscale thumbnail (seq-cached: ~0.002ms when static, lazy GPU read when changed)."""
+        hint_fn = getattr(self._backend, "latest_seq_hint", None)
+        if callable(hint_fn):
+            hint = hint_fn(self.monitor_index)
+            if hint is not None:
+                h_mon, h_seq = hint
+                with self._thumb_lock:
+                    if self._thumb_cache is not None and self._thumb_seq == h_seq and self._thumb_mon == h_mon:
+                        return self._thumb_cache
+        with_bgra = getattr(self._backend, "with_latest_bgra", None)
+        if callable(with_bgra):
+            return with_bgra(
+                self.monitor_index,
+                lambda bgra, mon, seq: self._compute_or_get_thumb(
+                    bgra, int(mon.get("index", self.monitor_index)), seq, is_bgra=True
+                ),
+            )
         bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
         return self._compute_or_get_thumb(bgr, int(mon.get("index", self.monitor_index)), seq)
 
     def grab(self, marker: tuple[int, int] | None = None) -> CapturedFrame:
-        import cv2
+        with_bgra = getattr(self._backend, "with_latest_bgra", None)
+        if callable(with_bgra):
+            def _grab_from_bgra(raw_bgra, mon, seq):
+                thumb = self._compute_or_get_thumb(
+                    raw_bgra, int(mon.get("index", self.monitor_index)), seq, is_bgra=True
+                )
+                h, w = raw_bgra.shape[:2]
+                long_edge = max(w, h)
+                if long_edge > self.max_edge:
+                    scale = self.max_edge / long_edge
+                    tw = self._align32(round(w * scale))
+                    th = self._align32(round(h * scale))
+                else:
+                    tw, th = self._align32(w), self._align32(h)
+                rgb_img = self._array_to_resized_rgb_pil(raw_bgra, tw, th, is_bgra=True, upscale=False)
+                return rgb_img, mon, thumb
 
-        raw_bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
-        thumb = self._compute_or_get_thumb(raw_bgr, int(mon.get("index", self.monitor_index)), seq)
-
-        h, w = raw_bgr.shape[:2]
-        long_edge = max(w, h)
-        if long_edge > self.max_edge:
-            scale = self.max_edge / long_edge
-            bgr = cv2.resize(
-                raw_bgr,
-                (max(1, round(w * scale)), max(1, round(h * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
+            rgb_img, mon, thumb = with_bgra(self.monitor_index, _grab_from_bgra)
         else:
-            bgr = raw_bgr.copy()
+            raw_bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
+            thumb = self._compute_or_get_thumb(raw_bgr, int(mon.get("index", self.monitor_index)), seq)
+
+            h, w = raw_bgr.shape[:2]
+            long_edge = max(w, h)
+            if long_edge > self.max_edge:
+                scale = self.max_edge / long_edge
+                tw = self._align32(round(w * scale))
+                th = self._align32(round(h * scale))
+            else:
+                tw, th = self._align32(w), self._align32(h)
+            rgb_img = self._array_to_resized_rgb_pil(raw_bgr, tw, th, is_bgra=False, upscale=False)
 
         if self.show_grid:
-            self._overlay_ruler_cv2(bgr)
-        self._overlay_marker_cv2(bgr, marker)
+            rgb_img = self._overlay_ruler_pil(rgb_img)
+        self._overlay_marker_pil(rgb_img, marker)
 
-        jpeg = self._encode_cv2(bgr)
-        out_w, out_h = bgr.shape[1], bgr.shape[0]
+        jpeg = self._encode_pil(rgb_img)
+        out_w, out_h = rgb_img.size
 
         return CapturedFrame(
             jpeg=jpeg,
@@ -997,37 +1136,57 @@ class NativeScreen:
         x1: int,
         y1: int,
         marker: tuple[int, int] | None = None,
+        *,
+        max_edge_override: int | None = None,
     ) -> CapturedFrame:
-        """Crop normalized [x0..x1, y0..y1] from native screen and resize to max_edge with local 0..1000 ticks."""
+        """Crop normalized [x0..x1, y0..y1] from native screen and resize (32px-aligned) with local 0..1000 coords."""
         x0, x1 = max(0, min(999, int(x0))), max(1, min(1000, int(x1)))
         y0, y1 = max(0, min(999, int(y0))), max(1, min(1000, int(y1)))
         if x1 <= x0 + 20 or y1 <= y0 + 20:
             return self.grab(marker=marker)
 
-        import cv2
+        target_edge = int(max_edge_override) if max_edge_override else min(self.max_edge, 640)
+        with_bgra = getattr(self._backend, "with_latest_bgra", None)
+        if callable(with_bgra):
+            def _grab_roi_from_bgra(raw_bgra, mon, seq):
+                thumb = self._compute_or_get_thumb(
+                    raw_bgra, int(mon.get("index", self.monitor_index)), seq, is_bgra=True
+                )
+                h, w = raw_bgra.shape[:2]
+                px0, px1 = round(w * x0 / 1000), max(1, round(w * x1 / 1000))
+                py0, py1 = round(h * y0 / 1000), max(1, round(h * y1 / 1000))
+                crop_bgra = raw_bgra[py0:py1, px0:px1]
+                ch, cw = crop_bgra.shape[:2]
+                scale = target_edge / max(1, max(cw, ch))
+                tw = self._align32(round(cw * scale))
+                th = self._align32(round(ch * scale))
+                rgb_img = self._array_to_resized_rgb_pil(
+                    crop_bgra, tw, th, is_bgra=True, upscale=(scale > 1.0)
+                )
+                return rgb_img, mon, thumb
 
-        raw_bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
-        thumb = self._compute_or_get_thumb(raw_bgr, int(mon.get("index", self.monitor_index)), seq)
+            rgb_img, mon, thumb = with_bgra(self.monitor_index, _grab_roi_from_bgra)
+        else:
+            raw_bgr, mon, seq = self._backend.grab_bgr(self.monitor_index)
+            thumb = self._compute_or_get_thumb(raw_bgr, int(mon.get("index", self.monitor_index)), seq)
 
-        h, w = raw_bgr.shape[:2]
-        px0, px1 = round(w * x0 / 1000), max(1, round(w * x1 / 1000))
-        py0, py1 = round(h * y0 / 1000), max(1, round(h * y1 / 1000))
-        crop = raw_bgr[py0:py1, px0:px1].copy()
-        ch, cw = crop.shape[:2]
-        scale = self.max_edge / max(1, max(cw, ch))
-        interp = cv2.INTER_AREA if scale <= 1.0 else cv2.INTER_CUBIC
-        zoomed = cv2.resize(
-            crop,
-            (max(1, round(cw * scale)), max(1, round(ch * scale))),
-            interpolation=interp,
-        )
+            h, w = raw_bgr.shape[:2]
+            px0, px1 = round(w * x0 / 1000), max(1, round(w * x1 / 1000))
+            py0, py1 = round(h * y0 / 1000), max(1, round(h * y1 / 1000))
+            crop = raw_bgr[py0:py1, px0:px1]
+            ch, cw = crop.shape[:2]
+            scale = target_edge / max(1, max(cw, ch))
+            tw = self._align32(round(cw * scale))
+            th = self._align32(round(ch * scale))
+            rgb_img = self._array_to_resized_rgb_pil(crop, tw, th, is_bgra=False, upscale=(scale > 1.0))
+
         # Draw standard image-local 0..1000 ruler so VLM grounding stays 100% aligned with its
         # native 0..1000 coordinate head; actuator projects local coords back via frame.roi.
         if self.show_grid:
-            self._overlay_ruler_cv2(zoomed, 0, 0, 1000, 1000, step_norm=100)
-        self._overlay_marker_cv2(zoomed, marker, x0, y0, x1, y1)
-        jpeg = self._encode_cv2(zoomed)
-        out_w, out_h = zoomed.shape[1], zoomed.shape[0]
+            rgb_img = self._overlay_ruler_pil(rgb_img, 0, 0, 1000, 1000, step_norm=100)
+        self._overlay_marker_pil(rgb_img, marker, x0, y0, x1, y1)
+        jpeg = self._encode_pil(rgb_img)
+        out_w, out_h = rgb_img.size
 
         return CapturedFrame(
             jpeg=jpeg,
@@ -1045,11 +1204,22 @@ class NativeScreen:
     def grab_zoom(
         self, cx_norm: int, cy_norm: int, marker: tuple[int, int] | None = None
     ) -> CapturedFrame:
-        """3x local zoom centered at (cx_norm, cy_norm) with GLOBAL 0..1000 coordinate ruler."""
+        """3x local zoom centered at (cx_norm, cy_norm) with 640px 32px-aligned crop."""
         half = 170
         x0 = max(0, min(1000 - 2 * half, cx_norm - half))
         y0 = max(0, min(1000 - 2 * half, cy_norm - half))
-        return self.grab_region(x0, y0, x0 + 2 * half, y0 + 2 * half, marker=marker)
+        return self.grab_region(x0, y0, x0 + 2 * half, y0 + 2 * half, marker=marker, max_edge_override=640)
+
+    def grab_delta_region(
+        self,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        marker: tuple[int, int] | None = None,
+    ) -> CapturedFrame:
+        """Foveated Delta crop capped at 384x384 (144 Qwen4 visual tokens) for fast same-window steps."""
+        return self.grab_region(x0, y0, x1, y1, marker=marker, max_edge_override=384)
 
     def active_window_box(
         self,

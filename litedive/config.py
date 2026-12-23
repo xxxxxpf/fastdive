@@ -90,23 +90,62 @@ def build_endpoint(realtime_url: str, model: str = "") -> str:
     return url
 
 
+def build_local_ws_url(local_url: str) -> str:
+    """Normalize http(s)/ws(s) local gateway URL into ws(s)://host:port/ws."""
+    raw = (local_url or "http://127.0.0.1:8080").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme == "http":
+        ws_scheme = "ws"
+    elif scheme == "https":
+        ws_scheme = "wss"
+    elif scheme in ("ws", "wss"):
+        ws_scheme = scheme
+    else:
+        raise ValueError("LITEDIVE_LOCAL_URL 必须是合法的 http(s):// 或 ws(s):// 地址。")
+    if not parsed.netloc:
+        raise ValueError("LITEDIVE_LOCAL_URL 缺少主机地址。")
+    path = parsed.path if parsed.path.endswith("/ws") else (parsed.path.rstrip("/") + "/ws")
+    return urlunsplit((ws_scheme, parsed.netloc, path, parsed.query, ""))
+
+
+def build_local_http_base(local_url: str) -> str:
+    """Normalize local gateway URL into http(s)://host:port for slow-brain /v1/chat/completions."""
+    raw = (local_url or "http://127.0.0.1:8080").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    http_scheme = "https" if scheme in ("https", "wss") else "http"
+    path = parsed.path.rstrip("/")
+    if path.endswith("/ws"):
+        path = path[:-3]
+    return urlunsplit((http_scheme, parsed.netloc, path, "", "")).rstrip("/")
+
+
 @dataclass(frozen=True)
 class Config:
+    backend: str = "local"  # Local SGLang Qwen4 + Qwen3-ASR Gateway
+    local_url: str = "http://127.0.0.1:6006"
+    local_api_key: str = ""
+    local_asr_model: str = "1.7b"
+    local_vad_soft_pause_ms: int = 130
+    local_vad_hard_end_ms: int = 250
+    local_vad_onnx_path: str = ""
+    delta_vision_enabled: bool = True
     api_key: str = ""
     realtime_url: str = ""
     model: str = ""
     realtime_headers: tuple[tuple[str, str], ...] = ()
-    realtime_image_mode: str = "buffer"  # "buffer" (input_image_buffer) or "item" (conversation.item.create input_image)
+    realtime_image_mode: str = "buffer"
     # Execution & speed tuning
     max_edge: int = DEFAULT_MAX_EDGE
     max_jpeg_bytes: int = DEFAULT_MAX_JPEG_BYTES
     max_steps: int = 24
     max_batch_actions: int = 14
-    settle_ms: int = 90
+    settle_ms: int = 45
     settle_timeout_ms: int = 750
     max_moving_ms: int = 320
     change_threshold: float = 0.15  # % of 96x60 thumb pixels changing by >12
-    show_grid: bool = True
+    show_grid: bool = False
     auto_zoom_on_miss: bool = True  # Automatically send 3x local zoom when a click misses or causes only micro-change
     auto_zoom_micro_pct: float = 1.2  # Max % thumb diff for micro-change auto-zoom (e.g. Excel cell focus shift)
     active_window_zoom: bool = True  # Automatically crop & upscale small active windows/dialogs to 1024px
@@ -148,7 +187,21 @@ class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
 
     @property
+    def is_local(self) -> bool:
+        return (self.backend or "realtime").strip().lower() == "local"
+
+    @property
+    def local_ws_url(self) -> str:
+        return build_local_ws_url(self.local_url)
+
+    @property
+    def local_http_base(self) -> str:
+        return build_local_http_base(self.local_url)
+
+    @property
     def endpoint(self) -> str:
+        if self.is_local:
+            return self.local_ws_url
         return build_endpoint(self.realtime_url, self.model)
 
     @property
@@ -203,6 +256,9 @@ class Config:
         return self.llm.max_tokens
 
     def validate(self) -> None:
+        if self.is_local:
+            _ = self.local_ws_url
+            return
         ep = self.endpoint
         key = (self.api_key or "").strip()
         if ep.startswith("wss://"):
@@ -211,13 +267,18 @@ class Config:
 
     @classmethod
     def load(cls, root: Path | None = None, **overrides: Any) -> "Config":
+        from .prefs import is_frozen, load_prefs, user_data_dir
+
         base = root or Path(__file__).resolve().parent.parent
-        dotenv = _load_dotenv((base / ".env",))
+        u_env = user_data_dir() / ".env"
+        b_env = base / ".env"
+        # Frozen apps check writable user data dir first so GUI-saved credentials override bundled defaults;
+        # source/CLI runs check project .env first and fall back to user data dir.
+        env_paths = (u_env, b_env) if is_frozen() else (b_env, u_env)
+        dotenv = _load_dotenv(env_paths)
 
         def get(name: str, default: str = "") -> str:
             return (os.environ.get(name) or dotenv.get(name) or default).strip()
-
-        from .prefs import load_prefs
 
         prefs = load_prefs()
         raw_priv_kw = get("LITEDIVE_PRIVACY_KEYWORDS")
@@ -270,7 +331,7 @@ class Config:
             return default
 
         raw_tts = (get("LITEDIVE_TTS") or str(prefs.get("tts") or "local")).strip().lower()
-        tts_backend = raw_tts if raw_tts in ("local", "cloud", "off") else "local"
+        tts_backend = "off" if raw_tts == "off" else "local"
 
         raw_img_mode = get("LITEDIVE_REALTIME_IMAGE_MODE", default="buffer").lower()
         image_mode = raw_img_mode if raw_img_mode in ("buffer", "item") else "buffer"
@@ -294,11 +355,50 @@ class Config:
             else:
                 cfg_overrides[k] = v
 
+        raw_backend = (str(overrides.get("backend") or "") or get("LITEDIVE_BACKEND", default="local")).strip().lower()
+        backend = "realtime" if raw_backend == "realtime" else "local"
+        local_url = (str(overrides.get("local_url") or "") or get("LITEDIVE_LOCAL_URL", default="http://127.0.0.1:6006")).strip()
+        local_api_key = (
+            str(overrides.get("local_api_key") or "")
+            or get("LITEDIVE_API_KEY")
+            or get("LITEDIVE_LOCAL_API_KEY")
+        ).strip()
+
         llm_cfg = cfg_overrides.pop("llm", None)
         if llm_cfg is None:
             llm_cfg = LLMConfig.load(root=base, **llm_overrides)
+            # In local backend mode, automatically wire slow-brain LLM to the same :6006 gateway
+            # if the user did not explicitly configure a separate cloud LLM endpoint.
+            if backend == "local" and llm_cfg.enabled and not llm_cfg.base_url:
+                http_base = build_local_http_base(local_url)
+                llm_cfg = LLMConfig(
+                    enabled=True,
+                    base_url=f"{http_base}/v1",
+                    api_key=local_api_key or "local-gateway",
+                    model=get("LITEDIVE_LLM_MODEL", default="qwen4-35b-a3b"),
+                    max_tokens=llm_cfg.max_tokens,
+                    timeout_s=llm_cfg.timeout_s,
+                    extra_headers=llm_cfg.extra_headers,
+                    thinking_param="enable_thinking",
+                )
+
+        raw_soft_ms = get("LITEDIVE_LOCAL_VAD_SOFT_MS")
+        soft_pause_ms = int(raw_soft_ms) if raw_soft_ms.isdigit() and int(raw_soft_ms) >= 60 else 130
+        raw_hard_ms = get("LITEDIVE_LOCAL_VAD_HARD_MS")
+        hard_end_ms = int(raw_hard_ms) if raw_hard_ms.isdigit() and int(raw_hard_ms) >= soft_pause_ms + 40 else 250
 
         kwargs: dict[str, Any] = dict(
+            backend=backend,
+            local_url=local_url,
+            local_api_key=local_api_key,
+            local_asr_model=get("LITEDIVE_LOCAL_ASR_MODEL", default="1.7b"),
+            local_vad_soft_pause_ms=soft_pause_ms,
+            local_vad_hard_end_ms=hard_end_ms,
+            local_vad_onnx_path=get("LITEDIVE_VAD_ONNX_PATH"),
+            delta_vision_enabled=get("LITEDIVE_DELTA_VISION", default="1").lower() not in ("0", "false", "no", "off"),
+            # M1 validated: Qwen4 achieves 100% grounding (2.8px median) WITHOUT yellow grid overlay
+            show_grid=(False if backend == "local" else True),
+            settle_ms=(45 if backend == "local" else 90),
             api_key=get("LITEDIVE_REALTIME_API_KEY"),
             realtime_url=get("LITEDIVE_REALTIME_URL"),
             model=get("LITEDIVE_REALTIME_MODEL"),

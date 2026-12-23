@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="mark" x1="56" y1="62" x2="206" y2="194" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <g fill="url(#mark)">
+    <!-- Forward-slanted L -->
+    <path d="M 80 62 L 106 62 L 84 168 L 122 168 L 116.6 194 L 52.6 194 Z" />
+    <!-- Semicircular D with parallel diagonal stencil cuts -->
+    <path d="M 120 62 L 140 62 A 66 66 0 0 1 140 194 L 130.6 194 L 136 168 L 140 168 A 40 40 0 0 0 140 88 L 114.6 88 Z" />
+    <!-- Optical focal dot -->
+    <circle cx="134" cy="128" r="15.5" />
+  </g>
+</svg>

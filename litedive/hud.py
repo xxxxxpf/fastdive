@@ -20,7 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .prefs import load_prefs, save_prefs
-from .usage import today_usage_brief
+from .usage import format_tok_short, load_quota_state, today_usage_brief
 
 _THEME = {
     "listening": {
@@ -277,13 +277,22 @@ class HudController:
         if not self.enabled:
             return
         try:
+            cmd = (
+                [sys.executable, "--internal-hud"]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "litedive.hud"]
+            )
+            popen_kw: dict[str, Any] = {}
+            if sys.platform == "win32":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self._proc = subprocess.Popen(
-                [sys.executable, "-m", "litedive.hud"],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
+                **popen_kw,
             )
             self._reader = threading.Thread(target=self._read_events, name="litedive-hud-io", daemon=True)
             self._reader.start()
@@ -378,13 +387,57 @@ class HudController:
         except OSError:
             pass
 
-    def flash_ripple(self, px: int, py: int) -> None:
-        """Show a subtle 220ms click-through ripple at (px, py) for visual click feedback."""
+    def flash_ripple(self, px: int, py: int, op: str = "c", label: str = "") -> None:
+        """Show a 540ms click-through, capture-invisible visual ripple at (px, py) with action styling."""
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             return
         try:
-            proc.stdin.write(f'{{"ripple":[{int(px)},{int(py)}]}}\n')
+            payload = {"ripple": [int(px), int(py), str(op or "c"), str(label or "")]}
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def show_subtitle(self, text: str, *, partial: bool = False, duration_ms: int = 1800, meta: str = "") -> None:
+        """Flash a 1-line live ASR subtitle pill right below the Dynamic Island (click-through & capture-invisible)."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        clean = " ".join((text or "").split()).strip()
+        if not clean:
+            return
+        try:
+            payload = {
+                "subtitle": {
+                    "text": clean[:72],
+                    "partial": bool(partial),
+                    "duration_ms": max(600, min(5000, int(duration_ms))),
+                    "meta": str(meta or "")[:24],
+                }
+            }
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def flash_key_toast(self, keys: str, label: str = "", kind: str = "key") -> None:
+        """Flash a subtle bottom-center translucent keycap/open toast (click-through & capture-invisible)."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        clean_k = (keys or "").strip()
+        if not clean_k:
+            return
+        try:
+            payload = {
+                "key_toast": {
+                    "keys": clean_k[:48],
+                    "label": str(label or "").strip()[:24],
+                    "kind": str(kind or "key"),
+                }
+            }
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             proc.stdin.flush()
         except OSError:
             pass
@@ -581,7 +634,17 @@ def _run_hud_process() -> int:
     import queue
 
     from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, QTimer
-    from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
+    from PySide6.QtGui import (
+        QBrush,
+        QColor,
+        QFont,
+        QFontMetrics,
+        QLinearGradient,
+        QPainter,
+        QPainterPath,
+        QPen,
+        QPolygonF,
+    )
     from PySide6.QtWidgets import (
         QApplication,
         QDialog,
@@ -718,13 +781,33 @@ def _run_hud_process() -> int:
             p.end()
 
     class _RippleOverlay(QWidget):
-        """Subtle 220ms click-through, capture-invisible cyan ripple shown on normal AI clicks."""
+        """60fps click-through, capture-invisible multi-ring ripple + mini action pill shown on AI pointer steps."""
+
+        _OP_STYLE: dict[str, tuple[str, str, str, float]] = {
+            # op: (ring_hex, core_hex, default_label, duration_s)
+            "c": ("#22D3EE", "#A5F3FC", "点击", 0.95),
+            "dc": ("#34D399", "#A7F3D0", "双击", 1.05),
+            "rc": ("#A78BFA", "#DDD6FE", "右键", 0.95),
+            "d": ("#FBBF24", "#FDE68A", "拖拽", 1.00),
+            "s": ("#3B82F6", "#60A5FA", "滚动", 0.92),
+            "m": ("#38BDF8", "#BAE6FD", "移动", 0.62),
+        }
 
         def __init__(self) -> None:
             super().__init__()
-            self._size = 64
+            self._w = 136
+            self._h = 122
+            self._cx = self._w / 2.0
+            self._cy = 48.0
             self._started_at = 0.0
-            self._duration_s = 0.22
+            self._duration_s = 0.54
+            self._op = "c"
+            self._label = "点击"
+            self._ring_hex = "#22D3EE"
+            self._core_hex = "#A5F3FC"
+            self._os_inited = False
+            font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
+            self._font = QFont(font_family, 10 if is_mac else 9, QFont.Weight.DemiBold)
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.WindowStaysOnTopHint
@@ -735,56 +818,297 @@ def _run_hud_process() -> int:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            self.setFixedSize(self._size, self._size)
+            self.setFixedSize(self._w, self._h)
 
-        def flash(self, tx: int, ty: int) -> None:
+            self._fps_timer = QTimer(self)
+            self._fps_timer.timeout.connect(self.tick)
+
+        def flash(self, tx: int, ty: int, op: str = "c", label: str = "") -> None:
             dpr = 1.0
             if sys.platform == "win32":
                 scr = app.primaryScreen()
                 if scr is not None:
                     dpr = max(1.0, float(scr.devicePixelRatio()))
-            lx = round(tx / dpr) - self._size // 2
-            ly = round(ty / dpr) - self._size // 2
+            ring_hex, core_hex, default_label, dur_s = self._OP_STYLE.get(
+                op, ("#22D3EE", "#A5F3FC", "操作", 0.54)
+            )
+            self._op = op
+            self._ring_hex = ring_hex
+            self._core_hex = core_hex
+            self._label = (label or default_label).strip()
+            self._duration_s = dur_s
             self._started_at = time.monotonic()
+
+            lx = round(tx / dpr - self._cx)
+            ly = round(ty / dpr - self._cy)
             self.move(lx, ly)
             if not self.isVisible():
                 self.show()
                 _apply_os_window_flags(self, level=1001, click_through=True)
+                self._os_inited = True
+            elif not self._os_inited:
+                _apply_os_window_flags(self, level=1001, click_through=True)
+                self._os_inited = True
             else:
                 _keep_hud_on_top(self, level=1001)
+            if not self._fps_timer.isActive():
+                self._fps_timer.start(16)
             self.update()
 
         def tick(self) -> None:
             if not self.isVisible():
+                if self._fps_timer.isActive():
+                    self._fps_timer.stop()
                 return
             if (time.monotonic() - self._started_at) >= self._duration_s:
+                self._fps_timer.stop()
                 self.hide()
                 return
             self.update()
 
         def paintEvent(self, _ev) -> None:
             elapsed = time.monotonic() - self._started_at
-            t = max(0.0, min(1.0, elapsed / self._duration_s))
+            t = max(0.0, min(1.0, elapsed / max(0.05, self._duration_s)))
             if t >= 1.0:
                 return
-            ease = 1.0 - (1.0 - t) * (1.0 - t)
-            c = self._size / 2.0
+            ease = 1.0 - (1.0 - t) ** 3
+            cx, cy = self._cx, self._cy
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-            ring_r = 5.0 + 21.0 * ease
-            ring_col = QColor("#22D3EE")
-            ring_col.setAlpha(int(215 * (1.0 - t)))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(ring_col, max(1.0, 2.4 * (1.0 - 0.5 * t))))
-            p.drawEllipse(QPointF(c, c), ring_r, ring_r)
+            # Special motion graphic for Scroll (`s`): slender transparent gliding wave-chevrons
+            # matching the exact translucent glow + crisp line aesthetic of click ripples (no heavy box!)
+            if self._op == "s":
+                scroll_up = "↑" in self._label
+                direction = -1.0 if scroll_up else 1.0
+                fade = max(0.0, (1.0 - t) ** 1.1)
+                if fade > 0.02:
+                    # 1. Slender vertical luminous ribbon wash at center (tall & narrow, not a chubby oval)
+                    if t < 0.65:
+                        gt = t / 0.65
+                        glow_col = QColor(self._ring_hex)
+                        glow_col.setAlpha(int(58 * (1.0 - gt)))
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(QBrush(glow_col))
+                        p.drawEllipse(QPointF(cx, cy), 8.5 + 2.5 * ease, 24.0 + 13.0 * ease)
 
-            if t < 0.55:
-                dot_col = QColor("#6EE7B7")
-                dot_col.setAlpha(int(210 * (1.0 - t / 0.55)))
+                    # 2. 3 slender, sharp glowing chevrons gliding smoothly along scroll direction
+                    glide = direction * (-11.0 + 24.0 * ease)
+                    for idx in range(3):
+                        wave_idx = (2 - idx) if scroll_up else idx
+                        spread = (idx - 1) * (12.0 + 3.0 * ease)
+                        by = cy + spread + glide * 0.78
+                        half_w = 7.2 + 1.2 * ease
+                        tip_dy = 7.8 * direction
+
+                        dist = abs((t * 2.3) - (wave_idx * 0.50 + 0.30))
+                        pulse = max(0.32, 1.0 - dist * 0.50)
+                        alpha = fade * pulse
+
+                        path = QPainterPath()
+                        path.moveTo(cx - half_w, by - tip_dy * 0.5)
+                        path.lineTo(cx, by + tip_dy * 0.5)
+                        path.lineTo(cx + half_w, by - tip_dy * 0.5)
+
+                        # Slim outer glow stroke
+                        halo_col = QColor(self._ring_hex)
+                        halo_col.setAlpha(int(85 * alpha))
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.setPen(
+                            QPen(
+                                halo_col,
+                                3.8,
+                                Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap,
+                                Qt.PenJoinStyle.RoundJoin,
+                            )
+                        )
+                        p.drawPath(path)
+
+                        # Crisp luminous core stroke
+                        core_col = QColor(self._ring_hex)
+                        core_col.setAlpha(int(245 * alpha))
+                        p.setPen(
+                            QPen(
+                                core_col,
+                                max(1.3, (2.3 if pulse > 0.72 else 1.8) * (1.0 - 0.30 * t)),
+                                Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap,
+                                Qt.PenJoinStyle.RoundJoin,
+                            )
+                        )
+                        p.drawPath(path)
+
+                    # 3. Same mini action pill below as click/double-click/right-click (steady hold so user reads clearly)
+                    if self._label:
+                        pill_alpha = 1.0 if t < 0.70 else max(0.0, (1.0 - t) / 0.30)
+                        if pill_alpha > 0.02:
+                            p.setFont(self._font)
+                            fm = p.fontMetrics()
+                            tw = fm.horizontalAdvance(self._label)
+                            pw = max(48.0, tw + 18.0)
+                            ph = 21.0
+                            px = cx - pw / 2.0
+                            py = cy + 42.0 - 3.0 * ease
+                            bg = QColor("#0B1120")
+                            bg.setAlpha(int(215 * pill_alpha))
+                            bd = QColor(self._ring_hex)
+                            bd.setAlpha(int(195 * pill_alpha))
+                            p.setBrush(QBrush(bg))
+                            p.setPen(QPen(bd, 1.1))
+                            p.drawRoundedRect(QRectF(px, py, pw, ph), ph / 2.0, ph / 2.0)
+                            txt = QColor("#F8FAFC")
+                            txt.setAlpha(int(245 * pill_alpha))
+                            p.setPen(QPen(txt))
+                            p.drawText(QRectF(px, py, pw, ph), Qt.AlignmentFlag.AlignCenter, self._label)
+                p.end()
+                return
+
+            # Lightweight soft dot pulse for Move (`m`) without a big expanding ripple
+            if self._op == "m":
+                fade = max(0.0, 1.0 - t)
+                glow_r = 8.0 + 8.0 * ease
+                gc = QColor(self._ring_hex)
+                gc.setAlpha(int(95 * fade))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(gc))
+                p.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
+                dc = QColor(self._core_hex)
+                dc.setAlpha(int(235 * fade))
+                p.setBrush(QBrush(dc))
+                p.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+                p.end()
+                return
+
+            # 1. Soft radial glow at impact point (fades quickly so underlying UI stays crisp)
+            if t < 0.65:
+                gt = t / 0.65
+                glow_r = 12.0 + 18.0 * ease
+                glow_col = QColor(self._ring_hex)
+                glow_col.setAlpha(int(72 * (1.0 - gt)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(glow_col))
+                p.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
+
+            # 2. Primary expanding water-ripple ring
+            r1 = 6.0 + 34.0 * ease
+            c1 = QColor(self._ring_hex)
+            c1.setAlpha(int(235 * (1.0 - t) ** 1.15))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(c1, max(1.2, 3.0 * (1.0 - 0.55 * t))))
+            p.drawEllipse(QPointF(cx, cy), r1, r1)
+
+            # 3. Secondary trailing ring — unified saturated primary hue across all click ops so inner ring
+            # stays equally crisp on both white and dark UI (dc uses a slightly larger delayed second wave)
+            delay = 0.22 if self._op == "dc" else 0.14
+            if t > delay:
+                t2 = min(1.0, (t - delay) / (1.0 - delay))
+                e2 = 1.0 - (1.0 - t2) ** 3
+                r2 = 5.0 + (32.0 if self._op == "dc" else 24.0) * e2
+                c2 = QColor(self._ring_hex)
+                c2.setAlpha(int((220 if self._op == "dc" else 195) * (1.0 - t2)))
+                p.setPen(QPen(c2, max(1.2, (2.5 if self._op == "dc" else 2.2) * (1.0 - 0.5 * t2))))
+                p.drawEllipse(QPointF(cx, cy), r2, r2)
+
+            # 4. Crisp luminous center pulse dot (same primary hue for consistent contrast on light backgrounds)
+            if t < 0.58:
+                dt = t / 0.58
+                dot_col = QColor(self._ring_hex)
+                dot_col.setAlpha(int(235 * (1.0 - dt)))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QBrush(dot_col))
-                p.drawEllipse(QPointF(c, c), 3.2 * (1.0 - 0.4 * t), 3.2 * (1.0 - 0.4 * t))
+                dot_r = 4.2 * (1.0 - 0.45 * dt)
+                p.drawEllipse(QPointF(cx, cy), dot_r, dot_r)
+
+            # 5. Floating mini action pill below the ripple so user instantly sees what step ran
+            if self._label:
+                pill_alpha = 1.0 if t < 0.70 else max(0.0, (1.0 - t) / 0.30)
+                if pill_alpha > 0.02:
+                    p.setFont(self._font)
+                    fm = p.fontMetrics()
+                    tw = fm.horizontalAdvance(self._label)
+                    pw = max(44.0, tw + 18.0)
+                    ph = 21.0
+                    px = cx - pw / 2.0
+                    py = cy + 40.0 - 4.0 * ease
+                    bg = QColor("#0B1120")
+                    bg.setAlpha(int(215 * pill_alpha))
+                    bd = QColor(self._ring_hex)
+                    bd.setAlpha(int(195 * pill_alpha))
+                    p.setBrush(QBrush(bg))
+                    p.setPen(QPen(bd, 1.1))
+                    p.drawRoundedRect(QRectF(px, py, pw, ph), ph / 2.0, ph / 2.0)
+
+                    txt = QColor("#F8FAFC")
+                    txt.setAlpha(int(245 * pill_alpha))
+                    p.setPen(QPen(txt))
+                    p.drawText(QRectF(px, py, pw, ph), Qt.AlignmentFlag.AlignCenter, self._label)
+
+            p.end()
+
+    class _LogoBadge(QWidget):
+        """Pure-vector LiteDive B1 rounded app icon rendered natively via QPainter (Retina-sharp, zero file deps)."""
+
+        def __init__(self, size: int = 20) -> None:
+            super().__init__()
+            self.setFixedSize(size, size)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        def paintEvent(self, _ev) -> None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.scale(self.width() / 256.0, self.height() / 256.0)
+
+            bg_grad = QLinearGradient(20.0, 12.0, 236.0, 244.0)
+            bg_grad.setColorAt(0.0, QColor("#152038"))
+            bg_grad.setColorAt(0.55, QColor("#0C1324"))
+            bg_grad.setColorAt(1.0, QColor("#080D1A"))
+
+            rim_grad = QLinearGradient(16.0, 12.0, 240.0, 244.0)
+            c_r0 = QColor("#94A3B8")
+            c_r0.setAlphaF(0.42)
+            c_r1 = QColor("#38BDF8")
+            c_r1.setAlphaF(0.24)
+            c_r2 = QColor("#34D399")
+            c_r2.setAlphaF(0.32)
+            rim_grad.setColorAt(0.0, c_r0)
+            rim_grad.setColorAt(0.5, c_r1)
+            rim_grad.setColorAt(1.0, c_r2)
+
+            p.setBrush(QBrush(bg_grad))
+            p.setPen(QPen(QBrush(rim_grad), 6.0))
+            p.drawRoundedRect(QRectF(8.0, 8.0, 240.0, 240.0), 56.0, 56.0)
+
+            mark_grad = QLinearGradient(56.0, 62.0, 206.0, 194.0)
+            mark_grad.setColorAt(0.0, QColor("#38BDF8"))
+            mark_grad.setColorAt(0.52, QColor("#2DD4BF"))
+            mark_grad.setColorAt(1.0, QColor("#34D399"))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(mark_grad))
+
+            l_path = QPainterPath()
+            l_path.moveTo(80.0, 62.0)
+            l_path.lineTo(106.0, 62.0)
+            l_path.lineTo(84.0, 168.0)
+            l_path.lineTo(122.0, 168.0)
+            l_path.lineTo(116.6, 194.0)
+            l_path.lineTo(52.6, 194.0)
+            l_path.closeSubpath()
+            p.drawPath(l_path)
+
+            d_path = QPainterPath()
+            d_path.moveTo(120.0, 62.0)
+            d_path.lineTo(140.0, 62.0)
+            d_path.arcTo(QRectF(74.0, 62.0, 132.0, 132.0), 90.0, -180.0)
+            d_path.lineTo(130.6, 194.0)
+            d_path.lineTo(136.0, 168.0)
+            d_path.lineTo(140.0, 168.0)
+            d_path.arcTo(QRectF(100.0, 88.0, 80.0, 80.0), -90.0, 180.0)
+            d_path.lineTo(114.6, 88.0)
+            d_path.closeSubpath()
+            p.drawPath(d_path)
+
+            p.drawEllipse(QPointF(134.0, 128.0), 15.5, 15.5)
             p.end()
 
     class _ControlPanel(QWidget):
@@ -804,8 +1128,9 @@ def _run_hud_process() -> int:
                 "monitor_count": 1,
                 "monitor_mode": "auto",  # "auto" | "1" | "2" ...
                 "sleeping": False,
+                "quota": {},
             }
-            self._panel_w = 322
+            self._panel_w = 372
             font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
@@ -842,6 +1167,16 @@ def _run_hud_process() -> int:
                     border-radius: 8px;
                     padding: 2px 7px;
                     font-size: 10px;
+                }}
+                QLabel#CostBadge[quota="warn"] {{
+                    background-color: #2B2110;
+                    color: #FBBF24;
+                    border-color: #78350F;
+                }}
+                QLabel#CostBadge[quota="exhausted"] {{
+                    background-color: #2D1219;
+                    color: #FCA5A5;
+                    border-color: #7F1D2D;
                 }}
                 QPushButton {{
                     background-color: #162030;
@@ -906,14 +1241,16 @@ def _run_hud_process() -> int:
             # Header
             hdr = QHBoxLayout()
             hdr.setSpacing(6)
+            logo_badge = _LogoBadge(20)
             title = QLabel("LiteDive 控制台")
             title.setStyleSheet("font-size: 12px; font-weight: bold; color: #F8FAFC;")
-            self._cost_lbl = QLabel("今日 0 tok")
+            self._cost_lbl = QLabel("今日 0 / -- tokens")
             self._cost_lbl.setObjectName("CostBadge")
             close_x = QPushButton("×")
             close_x.setObjectName("CloseMini")
             close_x.setCursor(Qt.CursorShape.PointingHandCursor)
             close_x.clicked.connect(self.hide)
+            hdr.addWidget(logo_badge)
             hdr.addWidget(title)
             hdr.addStretch(1)
             hdr.addWidget(self._cost_lbl)
@@ -947,14 +1284,14 @@ def _run_hud_process() -> int:
             self._toggle_btns: dict[str, QPushButton] = {}
             self._toggle_btns["ptt"] = _make_toggle_row("按键说话 (按住右Option/右Alt)", "ptt")
 
-            # 3-way TTS segmented row
+            # 2-way local OS TTS toggle (开启 / 关闭)
             tts_row = QHBoxLayout()
             tts_lbl = QLabel("语音播报")
             tts_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
             tts_row.addWidget(tts_lbl)
             tts_row.addStretch(1)
             self._tts_btns: dict[str, QPushButton] = {}
-            for val, txt in (("local", "本地零费"), ("cloud", "云端"), ("off", "关闭")):
+            for val, txt in (("local", "开启"), ("off", "关闭")):
                 b = QPushButton(txt)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
                 b.clicked.connect(lambda _c=False, v=val: self._set_choice("tts", v))
@@ -1044,6 +1381,8 @@ def _run_hud_process() -> int:
 
         def sync_settings(self, updates: dict[str, Any]) -> None:
             self._settings.update(updates)
+            if "quota" in updates:
+                self.refresh_cost()
             self._refresh_ui()
 
         def _toggle_bool(self, key: str) -> None:
@@ -1127,10 +1466,19 @@ def _run_hud_process() -> int:
 
         def _on_doctor_click(self) -> None:
             try:
+                cmd = (
+                    [sys.executable, "--internal-doctor"]
+                    if getattr(sys, "frozen", False)
+                    else [sys.executable, "-m", "litedive.doctor"]
+                )
+                popen_kw: dict[str, Any] = {}
+                if sys.platform == "win32":
+                    popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 subprocess.Popen(
-                    [sys.executable, "-m", "litedive.doctor"],
+                    cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    **popen_kw,
                 )
             except Exception:
                 pass
@@ -1145,14 +1493,32 @@ def _run_hud_process() -> int:
             emit("quit")
 
         def refresh_cost(self) -> None:
-            toks = today_usage_brief()
-            if toks >= 10_000:
-                tok_s = f"{toks / 10_000.0:.1f}万"
-            elif toks > 0:
-                tok_s = f"{toks:,}"
+            q = self._settings.get("quota")
+            if not isinstance(q, dict) or not q:
+                q = load_quota_state() or {}
+            local_today = today_usage_brief()
+            srv_today = int(q.get("today_used") or 0) if isinstance(q, dict) else 0
+            toks = max(local_today, srv_today)
+            today_s = format_tok_short(toks)
+
+            q_state = "ok"
+            if isinstance(q, dict) and q:
+                if q.get("unlimited"):
+                    rem_s = "无限"
+                else:
+                    lim = int(q.get("limit") or 0)
+                    rem = max(0, int(q.get("remaining") or 0))
+                    rem_s = f"剩余 {format_tok_short(rem)}"
+                    if lim > 0 and rem == 0:
+                        q_state = "exhausted"
+                    elif lim > 0 and (rem / float(lim)) <= 0.10:
+                        q_state = "warn"
+                self._cost_lbl.setText(f"今日 {today_s} / {rem_s} tokens")
             else:
-                tok_s = "0"
-            self._cost_lbl.setText(f"今日 {tok_s} tok")
+                self._cost_lbl.setText(f"今日 {today_s} / -- tokens")
+            self._cost_lbl.setProperty("quota", q_state)
+            self._cost_lbl.style().unpolish(self._cost_lbl)
+            self._cost_lbl.style().polish(self._cost_lbl)
 
         def _refresh_ui(self) -> None:
             for key, btn in self._toggle_btns.items():
@@ -1162,7 +1528,8 @@ def _run_hud_process() -> int:
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
 
-            cur_tts = str(self._settings.get("tts") or "local")
+            raw_tts = str(self._settings.get("tts") or "local").strip().lower()
+            cur_tts = "off" if raw_tts == "off" else "local"
             for val, btn in self._tts_btns.items():
                 btn.setProperty("active", "true" if cur_tts == val else "false")
                 btn.style().unpolish(btn)
@@ -1236,8 +1603,359 @@ def _run_hud_process() -> int:
             self.show()
             _apply_os_window_flags(self, level=1001, click_through=False)
 
+    class _KeyToastOverlay(QWidget):
+        """Calm action pill anchored directly below the Dynamic Island (click-through, capture-invisible)."""
+
+        _MAC_SYMBOLS: dict[str, str] = {
+            "cmd": "⌘",
+            "command": "⌘",
+            "meta": "⌘",
+            "win": "⌘",
+            "shift": "⇧",
+            "alt": "⌥",
+            "option": "⌥",
+            "ctrl": "⌃",
+            "control": "⌃",
+            "enter": "↵",
+            "return": "↵",
+            "backspace": "⌫",
+            "bksp": "⌫",
+            "delete": "⌫",
+            "del": "⌫",
+            "forwarddelete": "⌦",
+            "esc": "Esc",
+            "escape": "Esc",
+            "tab": "⇥",
+            "space": "Space",
+            "spacebar": "Space",
+            "up": "↑",
+            "arrowup": "↑",
+            "down": "↓",
+            "arrowdown": "↓",
+            "left": "←",
+            "arrowleft": "←",
+            "right": "→",
+            "arrowright": "→",
+            "pageup": "PgUp",
+            "pgup": "PgUp",
+            "pagedown": "PgDn",
+            "pgdn": "PgDn",
+            "home": "Home",
+            "end": "End",
+        }
+        _WIN_SYMBOLS: dict[str, str] = {
+            "ctrl": "Ctrl",
+            "control": "Ctrl",
+            "shift": "Shift",
+            "alt": "Alt",
+            "option": "Alt",
+            "win": "Win",
+            "cmd": "Win",
+            "command": "Win",
+            "meta": "Win",
+            "enter": "Enter",
+            "return": "Enter",
+            "backspace": "Backspace",
+            "bksp": "Backspace",
+            "delete": "Del",
+            "del": "Del",
+            "esc": "Esc",
+            "escape": "Esc",
+            "tab": "Tab",
+            "space": "Space",
+            "spacebar": "Space",
+            "up": "↑",
+            "arrowup": "↑",
+            "down": "↓",
+            "arrowdown": "↓",
+            "left": "←",
+            "arrowleft": "←",
+            "right": "→",
+            "arrowright": "→",
+        }
+        _HINTS: dict[str, str] = {
+            "cmd+s": "保存",
+            "ctrl+s": "保存",
+            "cmd+z": "撤销",
+            "ctrl+z": "撤销",
+            "cmd+shift+z": "重做",
+            "ctrl+y": "重做",
+            "cmd+w": "关闭",
+            "ctrl+w": "关闭",
+            "cmd+q": "退出应用",
+            "alt+f4": "退出应用",
+            "cmd+n": "新建",
+            "ctrl+n": "新建",
+            "cmd+t": "新标签",
+            "ctrl+t": "新标签",
+            "cmd+l": "地址栏",
+            "ctrl+l": "地址栏",
+            "cmd+a": "全选",
+            "ctrl+a": "全选",
+            "cmd+c": "复制",
+            "ctrl+c": "复制",
+            "cmd+v": "粘贴",
+            "ctrl+v": "粘贴",
+            "cmd+x": "剪切",
+            "ctrl+x": "剪切",
+            "cmd+f": "查找",
+            "ctrl+f": "查找",
+            "cmd+r": "刷新",
+            "ctrl+r": "刷新",
+            "cmd+tab": "切换应用",
+            "alt+tab": "切换应用",
+            "cmd+space": "聚焦搜索",
+            "cmd+shift+g": "前往路径",
+            "cmd+backspace": "移到废纸篓",
+            "cmd+delete": "移到废纸篓",
+            "cmd+left": "后退",
+            "alt+left": "后退",
+            "cmd+right": "前进",
+            "alt+right": "前进",
+            "cmd+ctrl+f": "全屏",
+            "f11": "全屏",
+            "esc": "取消",
+            "enter": "确认",
+            "delete": "清除",
+        }
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._tokens: list[str] = []
+            self._label = ""
+            self._kind = "key"
+            self._started_at = 0.0
+            self._duration_s = 2.2
+            self._os_inited = False
+            self._anchor: QWidget | None = None
+            self._target_w = 140
+            self._target_h = 32
+            font_family = "PingFang SC" if is_mac else "Microsoft YaHei UI"
+            self._font_key = QFont(font_family, 10 if is_mac else 9, QFont.Weight.DemiBold)
+            self._font_lbl = QFont(font_family, 10 if is_mac else 9, QFont.Weight.Normal)
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+                | Qt.WindowType.WindowTransparentForInput
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setFixedSize(self._target_w, self._target_h)
+
+            self._fps_timer = QTimer(self)
+            self._fps_timer.timeout.connect(self.tick)
+
+        def reposition(self, anchor_pill: QWidget | None = None) -> None:
+            if anchor_pill is not None:
+                self._anchor = anchor_pill
+            pill_ref = self._anchor
+            if pill_ref is None:
+                return
+            pg = pill_ref.geometry()
+            scr = app.screenAt(pg.center()) or app.primaryScreen()
+            sg = scr.geometry() if scr is not None else QRectF(0, 0, 1440, 900).toRect()
+            sw, sh = self._target_w, self._target_h
+            tx = round(pg.x() + (pg.width() - sw) / 2.0)
+            tx = max(sg.x() + 10, min(sg.x() + sg.width() - sw - 10, tx))
+            below_y = pg.y() + pg.height() + 5
+            if below_y + sh <= sg.y() + sg.height() - 10:
+                ty = below_y
+            else:
+                ty = max(sg.y() + 10, pg.y() - sh - 5)
+            self.setFixedSize(sw, sh)
+            self.setGeometry(tx, ty, sw, sh)
+
+        @classmethod
+        def _format_tokens(cls, keys: str) -> list[str]:
+            sym = cls._MAC_SYMBOLS if is_mac else cls._WIN_SYMBOLS
+            out: list[str] = []
+            for part in keys.split("+"):
+                p = part.strip()
+                if not p:
+                    continue
+                low = p.lower()
+                if low in sym:
+                    out.append(sym[low])
+                elif len(p) == 1:
+                    out.append(p.upper())
+                elif low.startswith("f") and low[1:].isdigit():
+                    out.append(p.upper())
+                else:
+                    out.append(p.capitalize())
+            return out
+
+        def flash(self, anchor_pill: QWidget, keys: str, label: str = "", kind: str = "key") -> None:
+            self._anchor = anchor_pill
+            self._kind = kind if kind in ("key", "open", "type") else "key"
+            if self._kind in ("open", "type"):
+                self._tokens = [keys]
+                self._label = label or ("打开" if self._kind == "open" else "输入")
+                self._duration_s = 2.5 if self._kind == "open" else 2.2
+            else:
+                norm_k = "+".join(p.strip().lower() for p in keys.split("+") if p.strip())
+                self._tokens = self._format_tokens(keys)
+                if not self._tokens:
+                    return
+                self._label = label or self._HINTS.get(norm_k, "")
+                self._duration_s = 2.2
+            self._started_at = time.monotonic()
+
+            fm_k = QFontMetrics(self._font_key)
+            fm_l = QFontMetrics(self._font_lbl)
+            if self._kind in ("open", "type"):
+                lbl_w = fm_l.horizontalAdvance(self._label)
+                val_w = fm_k.horizontalAdvance(self._tokens[0])
+                box_w = max(84, min(360, lbl_w + val_w + 34))
+            else:
+                caps_w = sum(max(20, fm_k.horizontalAdvance(tok) + 12) for tok in self._tokens)
+                gaps_w = max(0, len(self._tokens) - 1) * 4
+                lbl_w = (fm_l.horizontalAdvance(self._label) + 9) if self._label else 0
+                box_w = max(64, min(340, caps_w + gaps_w + lbl_w + 22))
+
+            self._target_w = int(box_w + 8)
+            self._target_h = 32
+            self.reposition(anchor_pill)
+
+            if not self.isVisible():
+                self.show()
+                self.reposition(anchor_pill)
+                _apply_os_window_flags(self, level=1001, click_through=True)
+                self._os_inited = True
+            elif not self._os_inited:
+                _apply_os_window_flags(self, level=1001, click_through=True)
+                self._os_inited = True
+            else:
+                _keep_hud_on_top(self, level=1001)
+            if not self._fps_timer.isActive():
+                self._fps_timer.start(16)
+            self.update()
+
+        def tick(self) -> None:
+            if not self.isVisible():
+                if self._fps_timer.isActive():
+                    self._fps_timer.stop()
+                return
+            if (time.monotonic() - self._started_at) >= self._duration_s:
+                self._fps_timer.stop()
+                self.hide()
+                return
+            self.update()
+
+        def paintEvent(self, _ev) -> None:
+            elapsed = time.monotonic() - self._started_at
+            if elapsed >= self._duration_s or not self._tokens:
+                return
+            fade_in = min(1.0, elapsed / 0.12)
+            rem = self._duration_s - elapsed
+            fade_out = min(1.0, rem / 0.38) if rem < 0.38 else 1.0
+            alpha = max(0.0, min(1.0, fade_in * fade_out))
+            if alpha <= 0.01:
+                return
+
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+            accent = "#22D3EE" if self._kind == "open" else ("#34D399" if self._kind == "type" else "#818CF8")
+            rect = QRectF(4.0, 3.0, float(self.width() - 8), float(self.height() - 6))
+            rad = rect.height() / 2.0
+
+            bg = QColor("#0B1120")
+            bg.setAlpha(int(228 * alpha))
+            bd = QColor(accent)
+            bd.setAlpha(int(175 * alpha))
+            p.setBrush(QBrush(bg))
+            p.setPen(QPen(bd, 1.1))
+            p.drawRoundedRect(rect, rad, rad)
+
+            if self._kind in ("open", "type"):
+                fm_l = QFontMetrics(self._font_lbl)
+                fm_k = QFontMetrics(self._font_key)
+                lw = float(fm_l.horizontalAdvance(self._label))
+                max_vw = max(30.0, rect.width() - lw - 28.0)
+                elided = fm_k.elidedText(self._tokens[0], Qt.TextElideMode.ElideRight, int(max_vw))
+                vw = float(fm_k.horizontalAdvance(elided))
+                gap = 7.0
+                content_w = lw + gap + vw
+                start_x = rect.x() + max(11.0, (rect.width() - content_w) / 2.0)
+
+                p.setFont(self._font_lbl)
+                ac = QColor(accent)
+                ac.setAlpha(int(235 * alpha))
+                p.setPen(QPen(ac))
+                p.drawText(
+                    QRectF(start_x, rect.y(), lw + 2.0, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    self._label,
+                )
+                p.setFont(self._font_key)
+                tc = QColor("#F8FAFC")
+                tc.setAlpha(int(245 * alpha))
+                p.setPen(QPen(tc))
+                p.drawText(
+                    QRectF(start_x + lw + gap, rect.y(), vw + 4.0, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    elided,
+                )
+                p.end()
+                return
+
+            # Render crisp centered keycaps + optional short Chinese action label
+            fm_k = QFontMetrics(self._font_key)
+            fm_l = QFontMetrics(self._font_lbl)
+            cap_widths = [float(max(20, fm_k.horizontalAdvance(tok) + 12)) for tok in self._tokens]
+            caps_total = sum(cap_widths) + max(0, len(cap_widths) - 1) * 4.0
+            lbl_w = float(fm_l.horizontalAdvance(self._label)) if self._label else 0.0
+            lbl_gap = 7.0 if self._label else 0.0
+            content_w = caps_total + lbl_gap + lbl_w
+            cur_x = rect.x() + max(10.0, (rect.width() - content_w) / 2.0)
+
+            p.setFont(self._font_key)
+            cap_h = 18.0
+            cap_y = rect.center().y() - cap_h / 2.0
+            for tok, cap_w in zip(self._tokens, cap_widths):
+                cap_bg = QColor("#1E293B")
+                cap_bg.setAlpha(int(235 * alpha))
+                cap_bd = QColor("#6366F1")
+                cap_bd.setAlpha(int(165 * alpha))
+                p.setBrush(QBrush(cap_bg))
+                p.setPen(QPen(cap_bd, 1.0))
+                p.drawRoundedRect(QRectF(cur_x, cap_y, cap_w, cap_h), 5.0, 5.0)
+
+                tc = QColor("#F8FAFC")
+                tc.setAlpha(int(248 * alpha))
+                p.setPen(QPen(tc))
+                p.drawText(
+                    QRectF(cur_x, cap_y, cap_w, cap_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    tok,
+                )
+                cur_x += cap_w + 4.0
+
+            if self._label:
+                p.setFont(self._font_lbl)
+                lc = QColor("#CBD5E1")
+                lc.setAlpha(int(230 * alpha))
+                p.setPen(QPen(lc))
+                p.drawText(
+                    QRectF(cur_x + (lbl_gap - 4.0), rect.y(), lbl_w + 4.0, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    self._label,
+                )
+            p.end()
+
     halo = _HaloOverlay()
-    ripple = _RippleOverlay()
+    ripples = [_RippleOverlay() for _ in range(3)]
+    ripple_cursor = [0]
+    key_toast_ov = _KeyToastOverlay()
+
+    def _spawn_ripple(rx: int, ry: int, rop: str = "c", rlabel: str = "") -> None:
+        slot = ripples[ripple_cursor[0] % len(ripples)]
+        ripple_cursor[0] = (ripple_cursor[0] + 1) % len(ripples)
+        slot.flash(rx, ry, op=rop, label=rlabel)
 
     class _HudPill(QWidget):
         def __init__(self) -> None:
@@ -1262,6 +1980,9 @@ def _run_hud_process() -> int:
 
             self._state = "listening"
             self._detail = "随时待命"
+            self._subtitle_text = ""
+            self._subtitle_partial = False
+            self._subtitle_until = 0.0
             self._muted = False
             self._paused = False
             self._hover = ""
@@ -1298,6 +2019,8 @@ def _run_hud_process() -> int:
             dx, dy = default_position()
             self.move(dx, dy)
             save_prefs({"hud_x": None, "hud_y": None})
+            if key_toast_ov.isVisible():
+                key_toast_ov.reposition(self)
             self.emit_bounds()
 
         def _keep_all_on_top(self) -> None:
@@ -1306,6 +2029,8 @@ def _run_hud_process() -> int:
                 _keep_hud_on_top(self._panel, level=1001)
             if halo.isVisible():
                 _keep_hud_on_top(halo, level=1001)
+            if key_toast_ov.isVisible():
+                _keep_hud_on_top(key_toast_ov, level=1001)
 
         def _hit_button(self, ex: float, ey: float) -> str:
             for name, bx, by in btn_centers:
@@ -1340,6 +2065,11 @@ def _run_hud_process() -> int:
                 self._paused = False
 
             self._panel.sync_settings({"sleeping": self._state == "sleeping"})
+            if self._state in ("confirm", "privacy", "paused", "stopped", "sleeping", "muted") or detail.startswith(
+                ("已完成", "已停止", "已取消", "检测到")
+            ):
+                self._subtitle_text = ""
+                self._subtitle_until = 0.0
 
             if self._state == "confirm":
                 now_m = time.monotonic()
@@ -1388,14 +2118,40 @@ def _run_hud_process() -> int:
                     if item is None:
                         self._panel.hide()
                         halo.hide()
-                        ripple.hide()
+                        key_toast_ov.hide()
+                        for r_ov in ripples:
+                            r_ov.hide()
                         app.quit()
                         return
-                    if "ripple" in item and isinstance(item["ripple"], list) and len(item["ripple"]) == 2:
+                    if "ripple" in item and isinstance(item["ripple"], list) and len(item["ripple"]) >= 2:
                         try:
-                            ripple.flash(int(item["ripple"][0]), int(item["ripple"][1]))
+                            rv = item["ripple"]
+                            rop = str(rv[2]) if len(rv) >= 3 else "c"
+                            rlabel = str(rv[3]) if len(rv) >= 4 else ""
+                            _spawn_ripple(int(rv[0]), int(rv[1]), rop, rlabel)
                         except (TypeError, ValueError):
                             pass
+                        continue
+                    if "subtitle" in item and isinstance(item["subtitle"], dict):
+                        sub_d = item["subtitle"]
+                        stxt = str(sub_d.get("text") or "").strip()
+                        if stxt:
+                            dur_ms = int(sub_d.get("duration_ms", 3200) or 3200)
+                            self._subtitle_text = stxt
+                            self._subtitle_partial = bool(sub_d.get("partial", False))
+                            self._subtitle_until = time.monotonic() + max(1.8, min(6.0, dur_ms / 1000.0))
+                            self.update()
+                        continue
+                    if "key_toast" in item and isinstance(item["key_toast"], dict):
+                        kt_d = item["key_toast"]
+                        kstr = str(kt_d.get("keys") or "").strip()
+                        if kstr:
+                            key_toast_ov.flash(
+                                self,
+                                kstr,
+                                label=str(kt_d.get("label") or ""),
+                                kind=str(kt_d.get("kind") or "key"),
+                            )
                         continue
                     if "level" in item:
                         try:
@@ -1431,21 +2187,25 @@ def _run_hud_process() -> int:
 
         def _tick_anim(self) -> None:
             self._phase += 0.19
+            now_t = time.monotonic()
+            if self._subtitle_until > 0.0 and now_t >= self._subtitle_until:
+                self._subtitle_text = ""
+                self._subtitle_until = 0.0
             if self._state == "listening":
-                now_t = time.monotonic()
                 target = self._level if (now_t - self._level_ts) <= 0.28 else 0.0
                 alpha = 0.62 if target > self._level_smooth else 0.28
                 self._level_smooth += (target - self._level_smooth) * alpha
                 if self._level_smooth < 0.005:
                     self._level_smooth = 0.0
             halo.tick(self._phase)
-            ripple.tick()
             self.update()
 
         def mouseMoveEvent(self, ev) -> None:
             if self._dragging:
                 delta = ev.globalPosition().toPoint() - self._drag_origin
                 self.move(self._win_origin + delta)
+                if key_toast_ov.isVisible():
+                    key_toast_ov.reposition(self)
                 return
             pos = ev.position()
             hit = self._hit_button(pos.x(), pos.y())
@@ -1561,6 +2321,12 @@ def _run_hud_process() -> int:
                 return ("点击继续 AI 接管" if self._paused else "急停并由人工接手"), "#CBD5E1"
             if hov == "quit":
                 return "退出 LiteDive", "#FCA5A5"
+            if (
+                self._subtitle_text
+                and time.monotonic() < self._subtitle_until
+                and st in ("listening", "thinking", "acting", "writing")
+            ):
+                return self._subtitle_text, ("#A7F3D0" if self._subtitle_partial else "#F8FAFC")
             label = _THEME.get(st, _THEME["listening"])["label"]
             detail = self._detail
             sub = detail if (detail and detail != label) else "LiteDive"

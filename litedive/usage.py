@@ -14,7 +14,57 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-DEFAULT_USAGE_PATH = Path(__file__).resolve().parent.parent / ".local" / "usage.jsonl"
+from .prefs import runtime_data_dir
+
+DEFAULT_USAGE_PATH = runtime_data_dir() / "usage.jsonl"
+DEFAULT_QUOTA_PATH = DEFAULT_USAGE_PATH.parent / "quota.json"
+
+
+def format_tok_short(n: int) -> str:
+    v = max(0, int(n or 0))
+    if v >= 100_000_000:
+        return f"{v / 100_000_000.0:.2f}亿"
+    if v >= 10_000:
+        return f"{v / 10_000.0:.1f}万"
+    if v > 0:
+        return f"{v:,}"
+    return "0"
+
+
+def save_quota_state(quota: dict[str, Any] | None, path: Path = DEFAULT_QUOTA_PATH) -> None:
+    """Persist latest server-authoritative token quota snapshot for instant HUD display."""
+    if not isinstance(quota, dict) or not quota:
+        return
+    try:
+        payload = {
+            "key_id": str(quota.get("key_id") or ""),
+            "key_name": str(quota.get("key_name") or ""),
+            "limit": int(quota.get("limit") or 0),
+            "used": int(quota.get("used") or 0),
+            "remaining": int(quota.get("remaining") if quota.get("remaining") is not None else -1),
+            "today_used": int(quota.get("today_used") or 0),
+            "unlimited": bool(quota.get("unlimited", False)),
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_quota_state(path: Path = DEFAULT_QUOTA_PATH) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        if isinstance(obj, dict) and ("remaining" in obj or "unlimited" in obj):
+            if str(obj.get("date") or "") != datetime.now().strftime("%Y-%m-%d"):
+                obj["today_used"] = 0
+            return obj
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
 
 
 def today_usage_brief(path: Path = DEFAULT_USAGE_PATH) -> int:
@@ -83,6 +133,7 @@ class UsageTracker:
         self.path = path
         self.enabled = enabled
         self._lock = threading.Lock()
+        self._quota: dict[str, Any] = load_quota_state() or {}
         self._session: dict[str, dict[str, int]] = defaultdict(
             lambda: {
                 "calls": 0,
@@ -122,6 +173,17 @@ class UsageTracker:
                     pass
         return norm
 
+    def update_quota(self, quota: dict[str, Any] | None) -> None:
+        if not isinstance(quota, dict) or not quota:
+            return
+        with self._lock:
+            self._quota = dict(quota)
+        save_quota_state(quota)
+
+    def quota_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._quota)
+
     def session_snapshot(self) -> dict[str, dict[str, int]]:
         with self._lock:
             return {k: dict(v) for k, v in self._session.items()}
@@ -132,7 +194,7 @@ class UsageTracker:
             return "[Usage] 本次会话暂无 token 消耗记录"
         parts: list[str] = []
         grand_total = 0
-        for src, label in (("omni", "Realtime"), ("tts", "TTS"), ("llm", "LLM")):
+        for src, label in (("local", "视觉快脑"), ("llm", "慢脑写作"), ("omni", "Realtime"), ("tts", "TTS")):
             b = snap.get(src)
             if not b or b["calls"] == 0:
                 continue
@@ -202,7 +264,7 @@ def format_usage_report(path: Path = DEFAULT_USAGE_PATH, *, days: int = 7) -> st
     def _fmt_group(title: str, group: dict[str, dict[str, int]]) -> list[str]:
         out_lines = [f"=== {title} ==="]
         tot_all = 0
-        for src, label in (("omni", "Realtime 主脑"), ("tts", "云端语音 TTS"), ("llm", "LLM 协处理器")):
+        for src, label in (("local", "视觉快脑 (Qwen4)"), ("llm", "慢脑写作/代码"), ("omni", "Realtime 主脑"), ("tts", "云端语音 TTS")):
             b = group.get(src)
             if not b or b["calls"] == 0:
                 continue

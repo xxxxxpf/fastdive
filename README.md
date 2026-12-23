@@ -1,230 +1,275 @@
-# LiteDive
+<p align="center">
+  <img src="assets/litedive-logo.svg" alt="LiteDive Logo" width="84" />
+</p>
 
-LiteDive 是一个面向 macOS 与 Windows 的**语音桌面操控助手**，采用「**通用 Realtime 主控 + 独立 OpenAI 兼容 LLM 协处理器**」双模型架构：
-- **实时主控（通用 Realtime WebSocket 接口）**：对接任意兼容 OpenAI Realtime WebSocket 协议的多模态实时模型端点（支持 `wss://` 云端或 `ws://` 本地自建服务），完成语音理解、屏幕视觉感知与键鼠操控；
-- **内容协处理器（独立通用 LLM 接口）**：完全独立于 Realtime 凭证与端点，对接任意 OpenAI 兼容 Chat Completions SSE 接口（云端 API、OpenRouter 或本地 `SGLang` / `vLLM` / `Ollama`），在需要写长文、写代码或看屏总结时后台流式生成，并与桌面窗口切换并行衔接，流式写入编辑器、直接落盘或流式朗读给用户。
+<h1 align="center">LiteDive</h1>
 
-整体基于纯视觉截屏与通用操作系统键鼠操控实现（不绑定任何特定软件私有插件/API），核心由 14 个轻量 Python 模块构成，支持跨平台运行。我们目前使用 `qwen3.8-omni-flash-realtime` 和 `deepseek-v4.1-flash-1214` 完成了整套实现与验证。
+<p align="center">
+  <strong>超低延迟 · 私有化单卡部署 · 跨平台纯视觉语音桌面操控引擎</strong><br/>
+  macOS &amp; Windows 全桌面操控 · 闭嘴到首动 <code>0.20–0.35s</code> · 单卡稳撑 <code>30–50</code> 人并发 · 内置 API Key 配额与 <code>/admin</code> 运维看板
+</p>
 
----
-
-## 一、项目介绍与核心功能
-
-### 1. 独特设计与速度表现
-
-- **原生 GPU 采流 + 闲时 0 FPS 按需推帧**：macOS 采用原生 `ScreenCaptureKit`（60fps 常驻 GPU 流，静止 0 CPU），Windows 采用 `DXGI (dxcam)`；Apple Silicon 实测完整抓屏 + `1024px` 缩放 + 网格 + JPEG 仅 **`5~8 ms`**（3× 局部放大 **`~2.2 ms`**），帧序号缓存的画面稳定检测仅 **`<0.01 ms`**。云端平时 **0 张/秒**，仅在开口瞬间与动作稳定后各推 1 张清晰单帧。
-- **双路提前预热（开口预热画面 + 后台预热连接）**：检测到开口说话或按下 PTT 的瞬间即抢先抓取并预热最新画面（你话未说完，画面已就位；6 秒内画面静止自动复用省流）；长会话临近滑窗上限时后台提前建好备用 WebSocket 连接，切换时实现 **`0 ms`** 无感热切。
-- **流式微批次并发执行 + 独立双脑并行**：以极简行式微 DSL 输出，支持单轮确定性多步微批次连招，**每收到一个换行符即刻并发执行**（遇到单步失败或局部放大立即熔断后续依赖动作，并配 4 周期与热点防循环守卫）；写长文、代码或看屏总结时 `0 ms` 后台拉起独立 LLM 流式生成，与主控开软件、切窗口并行推进。
-- **零子进程系统感知与纯视觉精瞄**：前台窗口边界与隐私窗口识别均走纯 `ctypes` 系统 API（约 **`0.3 ms`**）；画面上采用右边缘无遮挡刻度、上步红十字落点回显、点击未命中/微变化 3× 自动精瞄，以及 Delta 弹窗与小对话框自动高清放大，统一局部 `0..1000` 坐标系自动反投影。
-- **低延迟语音与交互细节**：默认服务端近场降噪 + `semantic_vad`（`340 ms` 断句），PTT 按键说话松手即时提交；本地零费语音 **`<1 ms`** 打断，跨 macOS 原生全屏 Space 悬浮灵动岛（不抢焦点、截屏隐身）与右键控制台全量开关持久化。
-
-### 2. 核心特性
-
-- **实时语音交互（默认模式）**
-  - 单模型端到端聆听与推理，默认不挂载额外旁路 ASR（按需可通过 `--transcript` 与 `LITEDIVE_ASR_MODEL` 开启只读字幕日志用于排错）。
-  - 支持服务端近场降噪、`semantic_vad` 断句、随时开口 `<50ms` 语音打断、**零费用本地系统原生语音播报**（`LocalSpeaker`，默认，macOS `say` / Windows 常驻 SAPI）与可选云端 Realtime 语音（`--tts cloud`）及回声屏蔽。
-  - **四档降噪防误触**（`关 / 安静 / 标准 / 办公`）：零依赖 `100Hz` 高通滤波 + 噪底门控 + 起始防抖（过滤键盘敲击、碰桌等 20ms 瞬时脉冲）并联动云端 VAD 阈值热更新，配合语义级 `ignore` 静默忽略旁人闲聊与可选**按键说话（`--ptt`，松手即时提交）**，大幅降低杂音误触发和 Token 消耗。
-- **流式逐行 DSL 并发执行与独立双脑协作**
-  - 模型以极简行式 DSL 输出指令（`c` 单击、`dc` 双击、`rc` 右键、`m` 悬停、`d` 平滑插值拖拽、`s` 滚动、`z` 3× 放大、`scr` 切屏、`t` 输入、`p` 剪贴板直贴、`k` 快捷键、`o` 打开应用/网址、`w` 等待、`llm`/`flush`/`read` 双脑协作、`confirm` 确认、`done`/`ignore`/`ask`/`stop` 终结），每收到一个换行符即刻并发执行，支持单轮确定性多步连招、4 周期与热点防循环守卫及异常熔断。
-  - **`llm [text|code|screen|think] "要求"`**：`0ms` 后台非阻塞启动独立 LLM 协处理器流式生成；`screen` 模式或提及屏幕内容时自动附带 `1024px` 截图看屏起草，主脑可在生成期间并行打开软件或定位光标。
-  - **`flush` / `flush "路径"`**：面向编辑器按段落实时流式粘贴（带前台窗口焦点变更保护，代码模式自动去围栏整块粘贴防缩进错乱）；指定路径时直接 UTF-8 安全落盘，拦截系统目录与 `.env`/`.ssh` 等敏感路径，覆盖已有非空文件自动触发确认闸门。
-  - **`read` / `read "内容"`**：用于总结网页/讲解内容等只读场景，将 LLM 生成内容按自然短句流式朗读，绝不往只读页面乱贴文字。
-- **ChangeGate 视觉门控 + 统一局部坐标系精瞄**
-  - **ChangeGate**：动作执行后以本地 `640×400` 灰度缩略图与焦点周边局部变化检测，按动作类型动态等待画面稳定（输入/滚动/快捷键 `50ms`，点击 `70ms`，打开应用 `110ms`），稳定后仅编码一次 JPEG 推送，静止时零推帧，视频/动效页面支持早退防卡顿；`speech_started` 时支持 `<6s` 静态画面复用免重复传图。
-  - **右边缘无遮挡刻度 + 红十字回显 + 统一 ROI 反投影**：全局 `0..1000` 网格 Y 轴数字对齐最右侧避免遮挡行号/侧边栏；所有局部放大视图（手动 `z` / `[WindowZoom]` / `[AutoZoom]` / `[PopupZoom]`）均在裁切区域内重绘精细 `0..1000` 刻度并精确反投影回全局屏幕坐标。
-  - **Auto-Zoom 与 Delta 弹窗自动放大（`[PopupZoom]`）**：点击未命中或仅引起 `≤ 1.2%` 微小变化（如 Excel 切单元格、小控件）时自动 3× 精瞄放大；点击弹出紧凑下拉菜单/右键菜单/浮层时，自动检测变化包围盒并裁切放大至 `1024px` 高清视图。
-  - **Active-Window Zoom（`[WindowZoom]`）**：焦点处于中小型弹窗或对话框时，自动按原生分辨率裁切并放大至 `1024px`。
-- **多显示器自动跟随与显式切屏**
-  - 说话、按键或恢复接管时自动跟随光标/前台窗口所在显示器，始终保持单屏 `1024px` 清晰度；也支持语音切屏（`scr 1 / 2 / next / left / right`）、右键控制中心实时切换或 `--monitor N` 锁定指定屏幕。
-- **跨平台统一 PySide6 灵动岛 HUD、视觉反馈与右键控制中心**
-  - macOS 与 Windows 统一使用轻量 `PySide6-Essentials` 独立子进程渲染（`398×46` Retina 抗锯齿胶囊），支持跨 macOS 原生全屏 Space 悬浮且不抢占当前应用焦点，对截屏自动隐身（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`），支持鼠标自由拖拽并持久化记忆位置与全部开关状态（`.local/prefs.json`）。
-  - **实时真音频波形**：左侧 3 条波形柱由降噪后真实麦克风 RMS 音量实时驱动，静音/暂停/隐私保护/休眠态自动归平。
-  - **操作可视化反馈**：普通点击/拖拽在目标落点弹出 `220ms` 轻量青绿色波纹（Click Ripple）；高危待确认态在灵动岛底部展示 15 秒倒计时进度条，并在目标坐标叠加呼吸琥珀色光环（Target Halo）。
-  - **右键控制中心**：右键点击灵动岛即可零重启实时切换按键说话（PTT）、语音播报模式（本地零费/云端/关闭）、4 档降噪防误触、隐私护盾与**自定义隐私避让词**、抢鼠标自动让权、高危物理确认、活跃显示器、手动休眠/唤醒、环境体检与位置复位，并实时展示今日 Token 用量。
-- **三重人机协同安全护盾**
-  - **不可逆操作物理确认闸门**：删除文件、清空废纸篓、覆盖已有文件、发送邮件/消息、付款/提交等动作先悬停目标并挂起 15 秒（超时自动取消）；语音模式下**仅接受物理确认**（点击 `✓`/`✗` 或 `Ctrl+Shift+Y` / `Ctrl+Shift+X`），批准前自动校验 TOCTOU 画面偏移（`≥ 8%` 拒执行）并还原原窗口焦点。
-  - **抢鼠标自动让权**：AI 操控期间若用户主动移动物理鼠标（默认位移 `≥ 90px`），立即中止当前推理与动作队列并让出控制权。
-  - **隐私护盾（Privacy Shield）**：自动识别密码管理器、系统授权框、浏览器无痕/隐私窗口、网银/支付页及用户自定义避让词，自动暂停抓屏、麦克风上传与 AI 动作并进入紫色「隐私保护」态；切离敏感窗口后自动恢复。
-- **启动 1 秒环境体检、空闲自动休眠、0ms 热切与 Token 统计**
-  - 启动前自动静默体检 Realtime / LLM 凭证、屏幕录制、辅助功能、麦克风与本地语音；缺失关键项时弹出图形化引导窗口（支持界面内直接填写保存 `.env` 与一键直达系统隐私设置）。
-  - 默认连续 `300s` 无指令自动休眠断开 WebSocket（零费用零推帧），点击 `▶` / 热键 / PTT 键瞬间唤醒重连；长会话每 `24` 帧在任务结束闲置 `5s` 后无感 `0ms` 热切（并同步最新语义记忆），连续 `ignore` 早期收口；自动记录各模型 Token 用量（`.local/usage.jsonl`）。
-
-### 3. 核心代码结构
-
-```text
-litedive/
-├── litedive/
-│   ├── __init__.py   # 包公共导出接口
-│   ├── __main__.py   # `python -m litedive` 入口
-│   ├── cli.py        # 命令行入口（voice / probe / usage / doctor）、麦克风采集与四档降噪滤波、日志落盘
-│   ├── config.py     # 通用 Realtime 配置、环境变量/.env 与本地偏好加载
-│   ├── wire.py       # 通用 OpenAI 兼容 Realtime WebSocket 协议封装（支持 buffer / item 两种图像模式与热更新）
-│   ├── engine.py     # 核心语音与动作调度模块（双模型衔接、确认闸门、Auto/PopupZoom、让权、隐私护盾、热切休眠）
-│   ├── dsl.py        # 流式行式 DSL 解析器、安全与路径/命令注入校验、用户否定识别
-│   ├── llm.py        # 完全独立的零依赖 OpenAI 兼容 SSE 流式 LLM 协处理器（独立 LLMConfig）
-│   ├── screen.py     # 跨平台原生 GPU 抓屏（macOS ScreenCaptureKit / Windows DXGI）、坐标映射、ChangeGate、隐私检测
-│   ├── actuator.py   # macOS (CoreGraphics/AppKit) 与 Windows (Win32) 原生键鼠、平滑拖拽、滚动与焦点控制
-│   ├── speaker.py    # 跨平台本地原生语音播报（默认，零费用）与可选 Realtime 云端播报、长文分句朗读与 <1ms 打断
-│   ├── hud.py        # 统一 PySide6 灵动岛胶囊、右键控制中心、真波形、点击波纹/确认光环、全局热键与 PTT
-│   ├── doctor.py     # 启动 1 秒环境体检与图形化配置/权限引导弹窗
-│   ├── prefs.py      # 本地持久化偏好（.local/prefs.json：位置与全部控制台开关）与 .env 安全写入
-│   └── usage.py      # 线程安全本地 JSONL Token 用量统计与报表格式化
-└── requirements.txt  # Python 依赖清单（按平台自动安装原生 GPU 采集依赖）
-```
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34D399.svg" alt="MIT License" /></a>
+  <a href="https://github.com/xxxxxpf/litedive/releases"><img src="https://img.shields.io/github/v/release/xxxxxpf/litedive?color=38BDF8&label=Releases" alt="GitHub Releases" /></a>
+</p>
 
 ---
 
-## 二、环境搭建与启动方式
+**LiteDive** 不依赖任何应用私有插件或 Accessibility DOM 树，仅凭原生 GPU 屏幕画面与操作系统级键鼠，即可通过自然语言语音操控任意桌面软件与网页。整套视觉推理（`Qwen4-35B-A3B-NVFP4`）、语音识别（`Qwen3-ASR-1.7B`）、多用户鉴权与监控看板可 **100% 私有化部署在单张自有 GPU 上**，零云端 API 费用、零录音与对话文本落盘。
 
-### 1. 基础环境要求
+## 核心指标总览
 
-- **操作系统**：macOS（Apple Silicon / Intel）或 Windows 10 / 11
-- **Python 版本**：**Python 3.10 及以上**（推荐 Python 3.11；不支持 3.8 / 3.9）
+| 维度 | 实测指标 / 工程特性 |
+| :--- | :--- |
+| **端到端首动延迟** | 闭嘴到鼠标/键盘首次响应 **`0.20 – 0.35s`**；确定性 Fast-Path 快捷指令 **`<0.2ms`** 零推理直出 |
+| **长任务首字延迟（TTFT）** | O(1) 单图前缀树 + 块级历史裁剪 + Hybrid RadixCache，20+ 轮长任务恒定 **`~120ms`** |
+| **视觉解码速度** | 单卡 `Qwen4-35B-A3B-NVFP4` 稳定 **`~190 – 210 tok/s`** |
+| **语音识别延迟（ASR）** | `Qwen3-ASR-1.7B` 中英混读高精度识别，稳态 P50 **`~65 – 95ms`** |
+| **单卡并发承载** | 单张 RTX PRO 6000 (96 GiB) 实测 **30–50 人**黄金响应区（E2E P50 `222–280ms` / P95 `<450ms`），极限峰值 **160 人 / 32 路同毫秒突发 / 19.2 QPS / 0 OOM** |
+| **内核级硬件急停** | macOS `Quartz.CGEventTap` / Windows `SetWindowsHookEx` 独立守护线程，抢鼠标 / 点击 / 双击 `Esc` 急停 **`~10–15ms`** |
+| **轻量化跨平台打包** | 零 OpenCV 依赖（`Pillow` + 纯 NumPy 管线）+ 精简 `PySide6`，单端安装包可瘦身至 **`~30–45 MB`** |
+| **多用户管控与隐私** | `SQLite WAL` 双通道 API Key 鉴权与配额账本 + 零外链 `/admin` 可视化看板；服务端**零录音、零对话文本、零提示词落盘** |
 
-### 2. 安装依赖
+---
+
+## 一、界面预览
+
+### 1. 前端客户端（灵动岛 HUD、交互状态与指针视觉反馈）
+
+所有悬浮窗、实时字幕、操作轻提示与指针动效均启用系统级防截屏标志（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）且不抢夺前台焦点——**用户全程清晰可见，模型截屏完全隐身**（下图所有组件均由 [litedive/hud.py](litedive/hud.py) 原生 PySide6 直接渲染）：
+
+![LiteDive 客户端灵动岛 HUD、右键控制台、交互状态与指针动效](assets/screenshots/frontend-hud.png)
+
+- **灵动岛胶囊（`398 × 46px`）与交互态**：跨全屏顶置、支持拖拽与复位；内置 3 柱实时麦克风波形与单行内嵌语音字幕（停留 `3.2s`），并在高危物理确认（倒计时底条 + `✓`/`✗`）、抢鼠标人工接手（`▶` 恢复）、敏感窗口隐私避让与真断连休眠间自动切换状态样式。
+- **右键快捷控制台（`372px`）**：顶栏集成 B1 矢量 Logo 与实时余额徽章 **`今日 XX / 剩余 XX tokens`**（余量 `<=10%` 琥珀预警、耗尽玫瑰红提示），零重启切换按键说话（PTT）/ 免手语音、语音播报、四档降噪、隐私护盾与自定义避让词、抢鼠标让权、高危确认、多屏锁定与立即休眠。
+- **居中操作轻提示 & 60fps 指针动效**：组合键、网页直开与文本输入轻提示紧贴胶囊正下方原子居中弹出；点击/双击水波涟漪与细长蓝光三连滚动箭头实时标示 AI 操作落点。
+
+### 2. 后端运维看板（`/admin` 多用户监控与 API Key 额度管理）
+
+浏览器访问 `https://你的服务端网关地址/admin` 即可登录零外链单页看板（3 秒自动刷新，支持深色/浅色主题）：
+
+![LiteDive 后端 /admin 监控与 API Key 额度看板](assets/screenshots/backend-admin.png)
+
+- **实时总览与 GPU 遥测**：顶部展示 `Gateway :6006` / `Qwen4 :30000` / `ASR 1.7B :30001` 健康状态与鉴权模式；8 项 KPI 实时监控活跃会话、慢脑并发、总/今日 Token、RadixCache 缓存命中率、视觉 TTFT / TPS / ASR 延迟，以及 `nvidia-smi` 显存、温度、算力利用率与功耗。
+- **趋势图表与调用分析**：支持 `1h / 24h / 7d / 30d` 切换全服总计与分用户 Token 消耗曲线、用户配额进度排行、双轴请求量与 TTFT/ASR 延迟趋势、以及四类调用占比环形图（`vision` / `step` / `slow` / `fast_path`）。
+- **在线会话与额度分发**：实时查看在线客户端并支持一键踢下线；一键发放新 Key（支持复制 `.env` 片段）、调整总额度与并发上限、启禁用（即时断连），并支持单用户调用明细审计与 CSV 导出。
+
+---
+
+## 二、核心架构与关键技术深度解析
+
+### 1. 端到端低延迟工程：将视觉编码隐藏在人类说话时间里
+
+| 阶段 | 典型耗时 | 关键工程优化 |
+| :--- | :---: | :--- |
+| **1. 端侧采音与双阈值 VAD** | `0 – 130ms` | 100Hz 一阶高通滤波 + Soft AGC + 300ms 环形预录 / 180ms 松键尾音保护；`130ms` 软停顿触发推测预推 |
+| **2. 开口并行推帧 & 预热** | **与说话并行隐藏** | 开口瞬间推送二进制 JPEG 帧，服务端立即触发 SGLang `max_tokens=1` Prefill 预热 ViT 与前缀缓存 |
+| **3. 语音识别（Qwen3-ASR-1.7B）** | `65 – 95ms` | 内存直转 16kHz WAV 零磁盘 I/O + 按音频时长动态限幅 `max_new_tokens` |
+| **4. 视觉快脑首字（Qwen4 TTFT）** | `115 – 135ms` | O(1) 单图前缀树 + 块级历史裁剪 100% 命中历史缓存 + `/dev/shm` 零 Base64 复用预热帧 |
+| **5. 首行流式 DSL 解码与执行** | `20 – 45ms` | 21 个 3–6 Token/行超短指令原语，收到首个换行符即边解码边驱动 OS 键鼠 |
+| **全链路合计（闭嘴 → 首动）** | **`~200 – 350ms`** | 命中 Fast-Path 确定性快捷指令时直接跳过第 4–5 步，推理耗时 **`<0.2ms`** |
+
+- **双阈值 VAD 推测预推（Speculative Pre-Inference）**：说话停顿满 **`130ms`（Soft Pause）** 即抢跑并行计算 ASR + 视觉推理并缓冲结果；静音满 **`250ms`（Hard End）** 确认说完后 **0ms 瞬发**；若用户继续说话（`speech.resume`），网关立刻通过 SGLang 请求 ID 调用 `/abort_request` 在 **`<5ms`** 内回收 GPU 槽位并丢弃推测缓冲。
+- **Turn Epoch 世代号隔离与 Soft Steering**：每轮绑定单调递增 `epoch`，支持随时开口插话纠偏与 `<1ms` 打断本地系统 TTS 播报，所有滞后帧与过期动作瞬间失效。
+
+### 2. Hybrid Mamba/Attention 推理与缓存工程
+
+- **O(1) 单图前缀树 + 块级裁剪（Chunked Eviction）**：
+  - 历史轮次仅以不可变的紧凑纯文本（`用户输入 + 已执行 DSL + 执行回执`）严格末尾追加，上下文恒定只保留**最新 1 帧图**，杜绝传统 GUI Agent 历史截图堆积导致的 TTFT 线性退化。
+  - 采用**块级裁剪**（上限 48 步，满时一次性保留最近 24 步）替代逐条滑窗，彻底避免逐条 `popleft` 导致前缀整体左移使 Hybrid RadixCache 失效的问题；配合 `--mamba-track-interval 64` 与 60s System Prompt 保活，20+ 轮长任务 TTFT 始终稳在 **`~120ms`**。
+- **`/dev/shm` 零 Base64 共享内存帧池（`ShmFrameCache`）**：网关按 `frame_hash` 将二进制 JPEG 原子写入内存盘 `/dev/shm/litedive_frames/`，以 `file://` URL 直喂同机 SGLang，配合 `SGLANG_VLM_CACHE_SIZE_MB=2048` 与 `--mm-preprocess-cache-size-mb 512`，省去 Base64 33% 体积膨胀与重复 ViT 预处理开销。
+- **零拷贝二进制帧协议（Protocol v1）+ `TCP_NODELAY=1`**：连接建立即关闭 Nagle 算法消除 `40–200ms` 小包粘连；媒体流直走 1 字节帧头二进制帧（`0x01` PCM、`0x02` Full JPEG、`0x03` 局部 Delta ROI JPEG），仅控制信令走 JSON。
+- **单卡双擎精细切分与慢脑并发隔离**：单张 GPU 上同跑 `Qwen4-35B-A3B-NVFP4`（`:30000`）与 `Qwen3-ASR-1.7B`（`:30001`），网关通过 `LITEDIVE_SLOW_CONCURRENCY=2` 限制慢脑长生成并发槽位，保障后台写作/编程不阻塞前台多用户视觉操控。
+
+### 3. 超短流式行式 DSL、快慢双脑协同与精准视觉闭环
+
+- **21 原语极简流式 DSL**：`c / dc / rc / m / d / s / z / scr / t / p / k / o / w / llm / flush / read / say / confirm / done / ask / stop / ignore`（坐标统一归一化 `0..1000`），相比 JSON Tool Call 节省 70%+ 解码 Token，且 Excel 多列 TSV 支持带公式一次贴完。
+- **快慢同权分级深度思考**：视觉操控快脑与 `llm text` / `llm screen`（写作/邮件/看屏总结）关闭深度思考（`enable_thinking=False`，TTFT **`~65ms`** 秒出流式粘贴或朗读）；`llm code` / `llm think`（写代码/深度分析）自动开启深度思考并在独立后台协程执行，代码自动剥离 Markdown 围栏整块粘贴或安全落盘，中途询问进度不会打断生成。
+- **零 OpenCV 轻量化原生抓屏与视觉防错**：
+  - macOS `ScreenCaptureKit` + `CoreMedia` 零拷贝懒转码、Windows `DXGI (dxcam)` Per-Monitor V2；图像处理全面迁移至 **`Pillow` + 纯 NumPy**（无 `opencv-python` 重依赖）。
+  - 动作后由 `ChangeGate` 判稳 + `local_changed()` 落点微变校验（区分点赞/收藏变色与真正点偏，杜绝反复连点）；局部变化自动切 `384×384`（对齐 `32×32` patch，约 144 tokens）Delta 帧；点偏自动触发 **3× AutoZoom**；内置多步闭环防早停、Excel 防飞底/防错列铁律、模态弹窗等待加载与灰色禁用按钮防死循环规则。
+  - **本机应用 `<0.02ms` 秒查 + 40+ 常见站点网页兜底**：启动后台索引本机已装 App，已装优先拉起桌面端（并智能等待冷启动防误重开），未装（如抖音、B 站、小红书、知乎、GitHub 等）零试错直开网页版。
+
+### 4. 四重人机安全护盾与隐私边界
+
+1. **内核级硬件急停（`~10–15ms`）**：macOS `Quartz.CGEventTap` / Windows `SetWindowsHookEx` 独立守护线程监听晃鼠、点击与双击 `Esc`，瞬间中断当前推理与动作（含拖拽轨迹与 `wait` 子步）。
+2. **高危物理确认 + TOCTOU 校验**：删文件、清空废纸篓、覆盖保存、对外发消息/付款前挂起 15 秒并高亮落点，需点击 **✓** 或按 `Ctrl+Shift+Y` 批准；执行前二次比对画面变化防 TOCTOU 误点并还原窗口焦点。
+3. **敏感窗口隐私护盾**：识别密码管理器、无痕浏览、网银支付页及自定义避让词自动暂停截屏与收音，切离自动恢复。
+4. **反死循环与否定反馈守卫**：自动拦截连续重复与 A↔B 乒乓死循环；听到「点错了/没点到」等否定反馈自动封禁失败坐标入口。
+5. **严格数据留存边界**：服务端数据库与日志**不保存**任何语音录音、用户口述文本、模型回复或提示词，仅留存脱敏统计与延迟指标；推理临时帧仅驻留 `/dev/shm` 内存盘。客户端仅覆盖保存当次 `last_run.log` 及本地用量计数。
+
+---
+
+## 三、单卡实测性能与并发容量
+
+实测硬件：单张 **NVIDIA RTX PRO 6000 Blackwell (96 GiB)**，`Qwen4-35B-A3B-NVFP4` (`:30000`) + `Qwen3-ASR-1.7B` (`:30001`) + `LiteDive Gateway` (`:6006`) 同卡共存（压测脚本：[server/bench_load_ramp.py](server/bench_load_ramp.py)）：
+
+### 1. 稳态多用户办公并发（15 → 160 人）
+
+| 模拟并发用户 | 实测吞吐 | 请求成功率 | ASR P50 | VLM TTFT (P50 / P95) | 全链路 E2E (P50 / P95) | 显存占用 (GiB) | 体验评级 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **15 人** | `1.99 req/s` | `100%` | `66.2 ms` | `134 / 234 ms` | **`239` / `364 ms`** | `92.2 / 95.6` | 极速流畅 |
+| **30 人** | `2.83 req/s` | `100%` | `62.5 ms` | `128 / 233 ms` | **`222` / `389 ms`** | `92.2 / 95.6` | 极速流畅 |
+| **50 人** | `3.44 req/s` | `100%` | `65.4 ms` | `181 / 259 ms` | **`280` / `448 ms`** | `92.9 / 95.6` | 黄金甜点上限 |
+| **80 人** | `7.37 req/s` | `100%` | `65.9 ms` | `240 / 339 ms` | **`427` / `1126 ms`** | `94.2 / 95.6` | 可用轻排队 |
+| **120 人** | `13.31 req/s` | `100%` | `71.2 ms` | `303 / 464 ms` | **`844` / `2132 ms`** | `86.1 / 95.6` | 高负载承压 |
+| **160 人** | `15.01 req/s` | `100%` | `71.1 ms` | `325 / 650 ms` | **`1498` / `3011 ms`** | `88.4 / 95.6` | 吞吐饱和稳态 |
+
+### 2. 同毫秒极限突发压测
+
+- 实测 **32 路同毫秒并发撞击 100% 通过（32/32）**，Qwen4 峰值吞吐 **`19.23 QPS`**，显存峰值 `92.2 / 95.6 GiB`，全程 **0 OOM**。
+- 推荐单张 96 GiB 卡承接 **30–50 人**日常高频团队办公；配合客户端 300s 闲置真断连休眠，可服务更大规模非同时在线团队。
+
+---
+
+## 四、客户端 Quickstart（终端用户）
+
+> **免配环境直接安装**：可直接前往 [GitHub Releases](https://github.com/xxxxxpf/litedive/releases) 下载编译好的 **macOS (`LiteDive-macOS-arm64.dmg`)** 或 **Windows (`LiteDive-Windows-x64-Setup.exe` / 绿色版 `.zip`)** 桌面应用，双击启动后在首次弹出的 GUI 弹窗中填入网关地址与 API Key 即可使用。下方为从源码运行步骤：
+
+### 1. 安装环境（Python 3.12）
 
 ```bash
-git clone https://github.com/xxxxxpf/litedive.git
-cd litedive
+conda create -n dive python=3.12 -y
+conda activate dive
 
-# 建议使用 conda 或 venv 创建独立环境（以 conda 为例）
-conda create -n litedive python=3.11 -y
-conda activate litedive
-
+# 进入包含 requirements.txt 的外层项目根目录（不要 cd 进内层 litedive/）
+cd ~/Desktop/litedive
 pip install -r requirements.txt
 ```
 
-> 核心依赖 `websockets`、`opencv-python-headless`、`numpy`、`sounddevice`、`PySide6-Essentials`，并按平台自动安装原生 GPU 抓屏后端：macOS 使用苹果原生 `ScreenCaptureKit`（`pyobjc-framework-ScreenCaptureKit`），Windows 使用 `DXGI Desktop Duplication`（`dxcam`）。
+### 2. 开启系统权限（仅首次）
 
-### 3. 配置环境变量（`.env`）
+- **macOS**：「系统设置 → 隐私与安全性」为终端（或 `LiteDive.app`）开启 **屏幕录制**、**辅助功能**、**麦克风** 3 项权限，授权后**彻底重启终端/应用**生效。
+  > 佩戴蓝牙耳机（如 AirPods）时，建议在「系统设置 → 声音 → 输入」选择 **MacBook 本机麦克风**（输出保留蓝牙耳机），避免蓝牙 HFP 窄带模式影响识别精度。
+- **Windows**：普通终端运行即可；操控管理员权限窗口时以**管理员身份**运行。
 
-在仓库根目录创建 `.env` 文件（已在 `.gitignore` 中忽略，**请勿提交到仓库**），也可直接运行 `python -m litedive doctor` 在图形窗口中填写保存：
+### 3. 配置 `.env`（网关地址与专属 API Key）
 
-```ini
-# ==========================================
-# 1. 通用 Realtime 主脑 API（必填）
-#    支持任意 OpenAI 兼容 Realtime WebSocket（wss:// 云端或 ws:// 本地）
-# ==========================================
-LITEDIVE_REALTIME_URL=wss://your-realtime-host/v1/realtime
-LITEDIVE_REALTIME_API_KEY=sk-你的Realtime密钥
-LITEDIVE_REALTIME_MODEL=你的实时多模态模型名
+在项目根目录（与 `requirements.txt` 同级）创建或编辑 `.env`（也可直接启动后在首次弹出的 GUI 体检框里图形化填写）：
 
-# 可选：自定义握手请求头（JSON 格式，例如对接 OpenAI Realtime 可填 {"OpenAI-Beta":"realtime=v1"}）
-# LITEDIVE_REALTIME_HEADERS=
-# 可选：图像发送协议模式：buffer（input_image_buffer，默认）或 item（conversation.item.create input_image）
-# LITEDIVE_REALTIME_IMAGE_MODE=buffer
-
-# ==========================================
-# 2. 独立通用 LLM 协处理器 API（可选，完全独立于上方 Realtime 配置）
-#    支持任意 OpenAI 兼容 Chat Completions 接口（云端 / OpenRouter / 本地 SGLang / vLLM / Ollama）
-# ==========================================
-LITEDIVE_LLM_ENABLED=1
-LITEDIVE_LLM_BASE_URL=https://your-llm-host/v1
-LITEDIVE_LLM_API_KEY=sk-你的LLM密钥
-LITEDIVE_LLM_MODEL=你的写作与代码模型名
-# 可选：思考模式参数风格：none（默认，通用兼容）/ enable_thinking / reasoning_effort
-# LITEDIVE_LLM_THINKING_PARAM=none
-# 可选：自定义 LLM 请求头（JSON 格式）
-# LITEDIVE_LLM_HEADERS=
-
-# ==========================================
-# 3. 语音、降噪与安全偏好（均为可选项）
-# ==========================================
-# LITEDIVE_VAD_TYPE=semantic_vad            # semantic_vad（默认）或 server_vad
-# LITEDIVE_AUDIO_NOISE_REDUCTION=near_field # near_field（默认）/ far_field / none
-# LITEDIVE_TTS=local                        # local（默认，系统原生零费用）/ cloud（Realtime 云端语音）/ off
-# LITEDIVE_VOICE=                           # 播报音色名（本地如 Tingting，云端留空用默认）
-# LITEDIVE_VIDEO_COMPACT=                   # 可选 none / normal（仅兼容服务端生效）
-# LITEDIVE_PTT=0                            # 设为 1 默认开启按键说话
-# LITEDIVE_TRANSCRIPT=0                     # 设为 1 开启旁路 ASR 调试字幕（需同时配置 LITEDIVE_ASR_MODEL）
-# LITEDIVE_ASR_MODEL=                       # 可选旁路转写模型名
-# LITEDIVE_NOISE_GATE=1                     # 设为 0 关闭本地高通滤波与噪底门控
-# LITEDIVE_NOISE_PROFILE=standard           # 降噪防误触档位：off / quiet / standard（默认）/ office
-# LITEDIVE_MOUSE_TAKEOVER=1                 # 设为 0 关闭抢鼠标自动让权
-# LITEDIVE_MOUSE_TAKEOVER_PX=90             # 触发抢鼠标让权的位移阈值（逻辑像素，默认 90）
-# LITEDIVE_PRIVACY_SHIELD=1                 # 设为 0 关闭敏感窗口隐私护盾
-# LITEDIVE_PRIVACY_KEYWORDS=                # 额外自定义隐私避让词（逗号分隔，也可在灵动岛右键菜单可视化编辑）
-# LITEDIVE_IDLE_SLEEP_SECONDS=300           # 连续无指令自动休眠秒数（默认 300，设为 0 关闭）
+```env
+LITEDIVE_LOCAL_URL=https://你的服务端网关地址
+LITEDIVE_API_KEY=ldk_你的专属API密钥
 ```
 
-### 4. 系统权限配置
-
-- **macOS**（必须在「系统设置 → 隐私与安全性」中为你运行命令的终端 App 如 Terminal / iTerm / VS Code 授权，授权后重启终端）：
-  1. **屏幕录制**（用于实时抓屏）
-  2. **辅助功能**（用于发送鼠标点击、滚动、键盘输入及全局热键/按键说话）
-  3. **麦克风**（语音交互必需）
-  - *音频提示*：部分 3.5mm 有线耳机存在模拟地线串音导致视频人声串入麦克风；如遇此现象，可在 macOS 声音设置中将「输入」设为内置麦克风、「输出」保持耳机，或右键灵动岛切到「办公」降噪档位 / 开启「按键说话」。
-- **Windows**：
-  1. 确保系统「隐私与安全性 → 麦克风」允许桌面应用访问。
-  2. 如需操控管理员权限软件，请以管理员身份运行终端启动 LiteDive。
-
-### 5. 启动方式
-
-#### ① 环境体检与连通性探针（首次搭建强烈建议先跑）
-
-一键检查凭证、系统权限、麦克风与本地语音，并验证截屏耗时、WebSocket 握手和首字推理延迟（TTFT）：
+### 4. 自检与启动
 
 ```bash
+conda activate dive
+cd ~/Desktop/litedive
+
+# 可选：环境体检 / 端到端链路测速 / 本地用量统计
 python -m litedive doctor
 python -m litedive probe
-```
+python -m litedive usage --days 7
 
-#### ② 语音操控模式（默认模式）
-
-直接运行即可进入语音操控模式（无需额外传 `voice`）；如需排错查看语音字幕日志，加 `--transcript` 即可：
-
-```bash
-# 常规启动（语音操控）
+# 直接启动（默认启动顶置灵动岛 HUD）
 python -m litedive
-
-# 开启旁路字幕日志排错（需在 .env 配置 LITEDIVE_ASR_MODEL）
-python -m litedive --transcript
 ```
 
-语音模式快捷键与灵动岛 HUD 操作：
+终端提示 `[Audio] 麦克风通道已就绪` 即可开始语音操控；**右键点击灵动岛**可零重启调整全部设置。
 
-| 热键 | 灵动岛交互 | 作用 |
-| :--- | :--- | :--- |
-| `Ctrl + Shift + M` | 麦克风图标 | 静音 / 取消静音（休眠态可直接唤醒） |
-| `Ctrl + Shift + X` | 停止 `■` / 播放 `▶` | 急停（用户接手）/ 恢复继续 / 唤醒休眠；处于「待确认」态时为**取消动作** |
-| `Ctrl + Shift + Y` | 绿色 `✓`（待确认时出现） | 确认执行高危/不可逆动作（待确认时左侧 `✓` 确认，右侧 `✗` 取消） |
-| 按住 `右 Option`（Mac）/ `右 Alt`（Win）或 `Ctrl + Shift + Space` | — | 开启按键说话（PTT）时按住收音、松开发送 |
-| — | **左键拖拽胶囊** | 自由移动灵动岛位置并自动记住 |
-| — | **右键点击胶囊** | 打开控制中心（实时开关 PTT / TTS / 4 档降噪 / 隐私护盾与避让词 / 抢鼠标让权 / 切屏 / 休眠 / 体检 / 查看今日 Token 用量） |
-| — | 最右侧 `×` 图标 | 退出 LiteDive |
+### 5. 常用命令行参数与热键
 
-#### ③ 查看本地 API Token 用量统计
+| 常用命令 / 参数 | 说明 |
+| :--- | :--- |
+| `python -m litedive [--ptt] [--no-speak]` | 启动语音操控（可选默认开启按键说话 / 关闭语音播报） |
+| `--noise-profile {off,quiet,standard,office}` | 本地降噪防误触档位（默认 `standard`） |
+| `--monitor N` | 锁定指定显示器（`1`=主屏，`2`=副屏；默认自动跟随光标） |
+| `--idle-sleep 300` | 连续无操作自动真断连休眠秒数（设为 `0` 关闭） |
+| `--dry-run` / `--no-hud` | 仅解析不执行键鼠 / 无头模式关闭灵动岛 |
 
-每次语音会话结束后会自动在日志末尾打印本次 `[Usage]` Token 汇总，并累计写入 `.local/usage.jsonl`，随时可查看报表：
+| 操作 | 快捷键 |
+| :--- | :--- |
+| **按键说话（开启 PTT 时）** | 按住 **右 Option（macOS）** / **右 Alt（Win）** 或 **`Ctrl+Shift+Space`** |
+| **硬件急停 / 恢复控制** | 直接**晃动鼠标**、点击鼠标、双击 **`Esc`**，或按 **`Ctrl+Shift+X`** |
+| **静音 / 恢复收音** | **`Ctrl+Shift+M`** |
+| **批准高危确认** | 点击灵动岛 **✓** 或按 **`Ctrl+Shift+Y`** |
+| **退出程序** | 终端按 **`Ctrl+C`** 或右键控制台点「退出」 |
+
+### 6. 打包成独立桌面 App（macOS `.app`/`.dmg` & Windows `.exe`）
+
+客户端已完成零 OpenCV 轻量化改造与 PyInstaller 精简裁剪（剔除 30+ 个未用 Qt 子模块，打包态自动将 `.env` 与日志写入系统用户应用目录，并内置首次启动 GUI 密钥配置弹窗），在目标系统本机一键打包：
 
 ```bash
-python -m litedive usage
-# 指定查看最近 30 天
-python -m litedive usage --days 30
+# macOS（生成 dist/LiteDive.app 与压缩安装包 dist/LiteDive.dmg，约 30–45 MB）
+conda activate dive && pip install -r requirements.txt
+bash packaging/build_mac.sh
+
+# Windows PowerShell（生成 dist/LiteDive/LiteDive.exe；装有 Inno Setup 自动生成 LiteDive-Setup.exe）
+conda activate dive; pip install -r requirements.txt
+powershell -ExecutionPolicy Bypass -File packaging/build_win.ps1
 ```
 
-#### ④ 常用命令行参数
+> macOS 未签名版本首次发给他人试用时，在目标 Mac 终端执行一次 `xattr -cr /Applications/LiteDive.app` 即可打开。
 
-| 参数 | 说明 |
-| :--- | :--- |
-| `--transcript` | 开启旁路 ASR 字幕日志（需配置 `LITEDIVE_ASR_MODEL`，默认关闭） |
-| `--ptt` | 开启按键说话（按住右 Option / 右 Alt 或 `Ctrl+Shift+Space` 说话，松开后自动提交） |
-| `--tts {local,cloud}` | 语音播报后端：`local`（默认，系统原生零费用播报）或 `cloud`（Realtime 云端语音） |
-| `--no-speak` | 关闭语音播报 |
-| `--noise-profile {off,quiet,standard,office}` | 本地降噪防误触档位（默认 `standard`） |
-| `--no-noise-gate` | 关闭本地 `100Hz` 高通滤波与噪底门控 |
-| `--noise-reduction {near_field,far_field,none}` | 服务端音频降噪模式（默认 `near_field`） |
-| `--no-mouse-takeover` | 关闭抢鼠标自动让权机制 |
-| `--no-privacy-shield` | 关闭敏感窗口隐私护盾自动避让 |
-| `--idle-sleep N` | 连续无指令自动休眠秒数（默认 `300`，设为 `0` 关闭） |
-| `--skip-doctor` | 跳过启动前环境体检弹窗 |
-| `--dry-run` | 仅推理与打印动作，不实际发送键鼠事件 |
-| `--no-hud` | 关闭顶置灵动岛悬浮状态条与全局热键 |
-| `--no-llm` | 关闭独立 LLM 流式写作/写代码协处理器 |
-| `--no-grid` | 关闭截图上的 `0..1000` 视觉坐标刻度网格 |
-| `--monitor N` | 锁定指定显示器编号（`1`=主屏，`2`=副屏；默认自动跟随光标/活动窗口） |
-| `--vad {semantic_vad,server_vad}` | 切换语音活动检测模式（默认 `semantic_vad`） |
-| `--compact {none,normal}` | 设置兼容服务端的视频紧凑聚合模式 |
-| `--days N` | `usage` 模式下展示最近天数（默认 `7`） |
+---
 
-> **日志与本地状态位置**：每次运行都会实时将带毫秒时间戳的完整日志写入根目录 `last_run.log`（**下次启动会覆盖**，复现到问题后请先保存或复制内容）；Token 用量累计在 `.local/usage.jsonl`，灵动岛位置与个人偏好保存在 `.local/prefs.json`。
+## 五、服务端部署与 `/admin` 运维（管理员）
+
+### 1. 硬件与一键拉起
+
+- **推荐硬件**：单张 48–96 GiB NVIDIA GPU（实测 RTX PRO 6000 96 GiB），CUDA 12.x；推理环境（`gga`）安装 `SGLang`，网关环境（`dive`）安装 `fastapi`、`uvicorn`、`httpx`、`websockets`。
+- **模型路径**：`model/Qwen4-35B-A3B-NVFP4` 与 `model/Qwen3-ASR-1.7B`。
+
+```bash
+# 1. 一键拉起 Qwen4 (:30000)、Qwen3-ASR-1.7B (:30001) 与统一网关 (:6006)
+bash server/launch_all.sh
+
+# 2. 检查三引擎健康状态
+curl -s http://127.0.0.1:6006/health
+
+# 3. 查看首次启动自动生成的管理员令牌（也可通过 LITEDIVE_ADMIN_TOKEN 固定）
+cat server/data/.admin_token
+```
+
+浏览器访问 `https://你的服务端网关地址/admin` 登录看板即可发放 API Key、调整用户额度、监控 GPU 与在线会话，以及导出单用户调用审计 CSV。
+
+> 生产环境建议用 `screen` / `tmux` 分别托管 `qwen4`、`asr` 与 `gateway`，升级网关与看板逻辑时仅需热重启 `gateway`，**无需重载大模型**。
+
+### 2. 服务端常用环境变量
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `LITEDIVE_GATEWAY_PORT` | `6006` | 统一网关对外监听端口 |
+| `LITEDIVE_REQUIRE_AUTH` | `1` | 强制开启 API Key 鉴权与配额拦截（`0` 仅限内网调试） |
+| `LITEDIVE_ADMIN_TOKEN` | 自动生成 | 固定 `/admin` 管理员令牌（默认持久于 `server/data/.admin_token`） |
+| `LITEDIVE_SLOW_CONCURRENCY` | `2` | 慢脑 SSE 最大并发槽位，保护前台视觉快脑低延迟 |
+| `SGLANG_QWEN4_URL` / `SGLANG_ASR_URL` | `:30000` / `:30001` | 内网 SGLang 双擎地址 |
+
+---
+
+## 六、项目目录结构
+
+```text
+litedive/
+├── .env                         # 客户端配置（LITEDIVE_LOCAL_URL 与 LITEDIVE_API_KEY）
+├── requirements.txt             # 客户端轻量化依赖（Pillow + NumPy + PySide6，零 OpenCV）
+├── README.md                    # 项目文档（含前后端实景截图）
+├── QUICKSTART.md                # 终端用户精简上手指南
+├── litedive-showcase.html       # 全离线项目演示与压测交互单页
+├── assets/                      # B1 品牌矢量 Logo (.svg/.png/.ico) 与 README 截图 (screenshots/)
+├── packaging/                   # PyInstaller 瘦身配置与 macOS/Windows 一键打包脚本
+├── litedive/                    # 跨平台客户端源码（cli/config/engine/hud/screen/actuator/dsl/llm/local_wire/vad/speaker/usage/prefs/doctor）
+└── server/                      # 单卡私有化服务端（gateway/sglang_client/session/fast_path/admin_store/admin_ui/launch_all.sh/bench_load_ramp.py）
+```
+
+---
+
+## 七、常见问题（FAQ）
+
+1. **提示「API Key 无效」或「Token 额度已用完」？**
+   检查 `.env`（打包版在 GUI 体检弹窗或用户应用目录）中的 `LITEDIVE_API_KEY` 是否无多余空格；若额度耗尽，管理员在 `/admin` 提升额度后直接继续使用即可。
+2. **macOS 已勾选权限但无法抓屏或控制键鼠？**
+   修改「屏幕录制」或「辅助功能」权限后必须彻底退出并重开终端/应用（`Cmd+Q` 后重开）；更换终端软件需重新勾选。
+3. **嘈杂环境下免手语音容易误触发？**
+   推荐右键灵动岛开启 **按键说话（PTT）** 实现 100% 防误触；若偏好免手，可将降噪切为 **`office`** 档，或在 `.env` 配置 `LITEDIVE_VAD_ONNX_PATH=/path/to/silero_vad.onnx` 并安装 `onnxruntime` 开启 2MB 神经 VAD。
+4. **云算力平台关机重启后外网地址变更？**
+   只需更新客户端的 `LITEDIVE_LOCAL_URL`；原有 `LITEDIVE_API_KEY` 以及服务端 `server/data/litedive_admin.db` 内的所有用户数据、配额与消耗历史全部完整保留。
+
+---
+
+## 八、开源协议
+
+本项目基于 **[MIT License](LICENSE)** 开源，可自由使用、修改与二次分发。第三方组件（如 `PySide6`、`SGLang`、`Qwen` 系列权重等）分别遵循其各自开源协议。

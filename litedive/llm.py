@@ -53,7 +53,8 @@ _SYSTEM_PROMPTS: dict[str, str] = {
         "严格要求：\n"
         "1. 只输出完整、规范、可直接运行的代码，不要在代码前后添加解释性废话。\n"
         "2. 保持规范缩进与必要简短注释。\n"
-        "3. 若附带屏幕截图（如报错信息或现有代码），请结合截图精准编写或修复。"
+        "3. 若附带屏幕截图（如报错信息或现有代码），请结合截图精准编写或修复。\n"
+        "4. 若用户要求“简单/基础/示例”实现，请保持精炼完整（约 60~160 行可运行代码），思考简明扼要、勿过度堆砌冗余菜单或长篇样板。"
     ),
 }
 
@@ -305,6 +306,10 @@ class LLMJob:
         with self._lock:
             return self._total_chars
 
+    def reasoning_chars(self) -> int:
+        with self._lock:
+            return self._reasoning_chars
+
     def full_text(self) -> str:
         with self._lock:
             return "".join(self._parts)
@@ -356,20 +361,35 @@ class LLMJob:
         *,
         timeout_s: float = 90.0,
         should_abort: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[str, str | None]:
         """Wait until the job completes or is aborted; returns (full_text, error_or_none)."""
         deadline = time.monotonic() + timeout_s
+        last_report = 0.0
         while True:
             if should_abort is not None and should_abort():
                 self.cancel()
                 return "", "已取消生成"
             with self._lock:
-                if self.done:
-                    if self.cancelled:
+                done = self.done
+                cancelled = self.cancelled
+                err = self.error
+                r_chars = self._reasoning_chars
+                c_chars = self._total_chars
+                if done:
+                    if cancelled:
                         return "", "已取消生成"
-                    if self.error:
-                        return "", self.error
+                    if err:
+                        return "", err
                     return "".join(self._parts), None
+            if on_progress is not None:
+                now_m = time.monotonic()
+                if (now_m - last_report) >= 0.25:
+                    last_report = now_m
+                    try:
+                        on_progress(r_chars, c_chars)
+                    except Exception:
+                        pass
             if time.monotonic() >= deadline:
                 self.cancel()
                 return "", "LLM 生成超时"
@@ -462,8 +482,11 @@ class StreamingLLMClient:
         else:
             user_content = job.prompt
 
-        enable_thinking = job.mode == "think"
-        max_tokens = max(self.cfg.max_tokens, 16384) if enable_thinking else max(self.cfg.max_tokens, 8192)
+        # Scheme B: enable thinking for code & think (high accuracy); disable for text/screen (60ms TTFT)
+        enable_thinking = job.mode in ("think", "code")
+        max_tokens = max(self.cfg.max_tokens, 8192) if job.mode == "code" else (
+            max(self.cfg.max_tokens, 16384) if enable_thinking else max(self.cfg.max_tokens, 6144)
+        )
         payload: dict[str, object] = {
             "model": job.model,
             "messages": [
@@ -537,10 +560,21 @@ class StreamingLLMClient:
         except urllib.error.HTTPError as exc:
             body = ""
             try:
-                body = exc.read().decode("utf-8", errors="replace")[:200]
+                body = exc.read().decode("utf-8", errors="replace")[:300]
             except Exception:
                 pass
-            err = f"HTTP {exc.code}: {body or exc.reason}"
+            friendly = ""
+            try:
+                jobj = json.loads(body)
+                if isinstance(jobj, dict):
+                    eobj = jobj.get("error")
+                    if isinstance(eobj, dict) and eobj.get("message"):
+                        friendly = str(eobj["message"])
+                    elif isinstance(eobj, str):
+                        friendly = eobj
+            except Exception:
+                pass
+            err = friendly or f"HTTP {exc.code}: {body or exc.reason}"
             job.mark_done(error=err)
             self.on_log(f"[LLM #{job.job_id}] 请求失败: {err}")
         except Exception as exc:

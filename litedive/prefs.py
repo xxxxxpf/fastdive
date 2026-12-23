@@ -1,15 +1,52 @@
-"""Lightweight local preferences (.local/prefs.json) and safe .env updater."""
+"""Lightweight local preferences and safe .env updater (dev + frozen .app/.exe aware)."""
 
 from __future__ import annotations
 
 import json
+import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_PREFS_PATH = REPO_ROOT / ".local" / "prefs.json"
-DEFAULT_ENV_PATH = REPO_ROOT / ".env"
+
+
+def is_frozen() -> bool:
+    """Return True when running inside a PyInstaller / Nuitka packaged desktop app."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def user_data_dir() -> Path:
+    """Return standard per-user writable data directory for LiteDive."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "LiteDive"
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA", "").strip()
+        if base:
+            return Path(base) / "LiteDive"
+        return Path.home() / "AppData" / "Roaming" / "LiteDive"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return (Path(xdg) if xdg else (Path.home() / ".config")) / "litedive"
+
+
+def runtime_data_dir() -> Path:
+    """Writable directory for prefs.json, usage.jsonl, and quota.json."""
+    return user_data_dir() if is_frozen() else (REPO_ROOT / ".local")
+
+
+def default_env_path() -> Path:
+    """Writable .env path (user data dir when frozen, repo root in source/CLI mode)."""
+    return (user_data_dir() / ".env") if is_frozen() else (REPO_ROOT / ".env")
+
+
+def default_log_path() -> Path:
+    """Writable last_run.log path."""
+    return (user_data_dir() / "last_run.log") if is_frozen() else (REPO_ROOT / "last_run.log")
+
+
+DEFAULT_PREFS_PATH = runtime_data_dir() / "prefs.json"
+DEFAULT_ENV_PATH = default_env_path()
 
 _LOCK = threading.Lock()
 
