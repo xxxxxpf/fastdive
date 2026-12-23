@@ -14,6 +14,10 @@
   <a href="https://github.com/xxxxxpf/litedive/releases"><img src="https://img.shields.io/github/v/release/xxxxxpf/litedive?color=38BDF8&label=Releases" alt="GitHub Releases" /></a>
 </p>
 
+<p align="center">
+  <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README_EN.md">English</a>
+</p>
+
 ---
 
 **LiteDive** 不依赖任何应用私有插件或 Accessibility DOM 树，仅凭原生 GPU 屏幕画面与操作系统级键鼠，即可通过自然语言语音操控任意桌面软件与网页。整套视觉推理（`Qwen4-35B-A3B-NVFP4`）、语音识别（`Qwen3-ASR-1.7B`）、多用户鉴权与监控看板可 **100% 私有化部署在单张自有 GPU 上**，零云端 API 费用、零录音与对话文本落盘。
@@ -244,12 +248,12 @@ cat server/data/.admin_token
 
 ```text
 litedive/
-├── .env                         # 客户端配置（LITEDIVE_LOCAL_URL 与 LITEDIVE_API_KEY）
+├── LICENSE                      # MIT 开源协议
+├── README.md / README_EN.md     # 中英双语项目文档（含前后端实景截图）
 ├── requirements.txt             # 客户端轻量化依赖（Pillow + NumPy + PySide6，零 OpenCV）
-├── README.md                    # 项目文档（含前后端实景截图）
-├── QUICKSTART.md                # 终端用户精简上手指南
 ├── litedive-showcase.html       # 全离线项目演示与压测交互单页
-├── assets/                      # B1 品牌矢量 Logo (.svg/.png/.ico) 与 README 截图 (screenshots/)
+├── .github/workflows/           # GitHub Actions 跨平台自动编译与 Release 发布工作流
+├── assets/                      # B1 品牌矢量 Logo (.svg/.png/.ico) 与文档截图 (screenshots/)
 ├── packaging/                   # PyInstaller 瘦身配置与 macOS/Windows 一键打包脚本
 ├── litedive/                    # 跨平台客户端源码（cli/config/engine/hud/screen/actuator/dsl/llm/local_wire/vad/speaker/usage/prefs/doctor）
 └── server/                      # 单卡私有化服务端（gateway/sglang_client/session/fast_path/admin_store/admin_ui/launch_all.sh/bench_load_ramp.py）
