@@ -85,6 +85,24 @@ _KEY_MAP: dict[str, str] = {
     "刷新页面": "k {mod}+r",
     "关闭标签页": "k {mod}+w",
     "关掉标签页": "k {mod}+w",
+    "关闭当前标签页": "k {mod}+w",
+    "关闭这个页面": "k {mod}+w",
+    "关掉这个页面": "k {mod}+w",
+    "关闭当前页面": "k {mod}+w",
+    "关掉当前页面": "k {mod}+w",
+    "关闭页面": "k {mod}+w",
+    "关掉页面": "k {mod}+w",
+    "关闭此页": "k {mod}+w",
+    "再关闭这个页面": "k {mod}+w",
+    "再关掉这个页面": "k {mod}+w",
+    "再关一个": "k {mod}+w",
+    "再关一个页面": "k {mod}+w",
+    "关闭一个页面": "k {mod}+w",
+    "关掉一个页面": "k {mod}+w",
+    "关闭网页": "k {mod}+w",
+    "关掉网页": "k {mod}+w",
+    "恢复标签页": "k {mod}+shift+t",
+    "重新打开标签页": "k {mod}+shift+t",
     "新建标签页": "k {mod}+t",
     "新开标签页": "k {mod}+t",
     "切回去": "k {switch_mod}+tab",
@@ -130,6 +148,7 @@ _APP_LAUNCH_MAP: dict[str, tuple[str, str]] = {
     "chrome": ("Google Chrome", "chrome"),
     "谷歌浏览器": ("Google Chrome", "chrome"),
     "safari": ("Safari", "msedge"),
+    "safari浏览器": ("Safari", "msedge"),
     "edge": ("Microsoft Edge", "msedge"),
     "设置": ("System Settings", "ms-settings:"),
     "系统设置": ("System Settings", "ms-settings:"),
@@ -218,16 +237,16 @@ def match_fast_path(
             break
 
     if core in _SCROLL_MAP:
-        return FastPathHit(dsl=_SCROLL_MAP[core] + "\n", rule=f"scroll:{core}")
+        return FastPathHit(dsl=_SCROLL_MAP[core] + "\ndone\n", rule=f"scroll:{core}")
 
     if core in _MONITOR_MAP:
-        return FastPathHit(dsl=_MONITOR_MAP[core] + "\n", rule=f"monitor:{core}")
+        return FastPathHit(dsl=_MONITOR_MAP[core] + "\ndone\n", rule=f"monitor:{core}")
 
     mod = "cmd" if os_name == "darwin" else "ctrl"
     switch_mod = "cmd" if os_name == "darwin" else "alt"
     if core in _KEY_MAP:
         cmd = _KEY_MAP[core].format(mod=mod, switch_mod=switch_mod)
-        return FastPathHit(dsl=cmd + "\n", rule=f"key:{core}")
+        return FastPathHit(dsl=cmd + "\ndone\n", rule=f"key:{core}")
 
     m = _OPEN_APP_RE.match(norm)
     if m:
@@ -235,6 +254,6 @@ def match_fast_path(
         target_pair = _APP_LAUNCH_MAP.get(alias)
         if target_pair:
             app_name = target_pair[0] if os_name == "darwin" else target_pair[1]
-            return FastPathHit(dsl=f'o "{app_name}"\n', rule=f"open:{alias}")
+            return FastPathHit(dsl=f'o "{app_name}"\ndone\n', rule=f"open:{alias}")
 
     return None

@@ -157,6 +157,7 @@ ignore          旁人闲聊/无关杂音静默忽略
 2. 确定性键盘/输入路径尽量合并 2~6 行；【Excel/表格防飞底与防错列铁律】① 严禁在表格中按 `k {_MOD}+down`（空表或末行按它会直接飞到第 1048576 行！）；② 新增整行前必须先看左上角名称框：若已在上一行 A 列（如 A1/A2），直接 1 轮输出 `k down` + `p "张三\\t苹果\\t3\\t2\\t=C2*D2"`（公式行号必须与目标行一致）；若当前不在 A 列（如 C3）或需跳指定空行，务必先 `k {_EXCEL_HOME_KEY}` 回到 A 列再 `k down`，或单击左上角名称框 → `p "A4"` → `k enter` 直达，严禁在 B/C 列直接粘贴整行！{_EXCEL_GOTO_HINT}③ 若行号意外跳到极大值（如 >1000 / 1048576），严禁用滚轮 `s` 慢慢上滚，立刻单击左上角名称框 → `p "A1"` → `k enter`（或按 `k {_MOD}+up`）一键回顶！④ 严禁盲猜 Y 坐标或同轮盲点+盲贴，若必须鼠标点单元格须先单点核对名称框无误后再写！{_DIALOG_PATH_HINT}
 3. 【弹窗加载与禁用按钮铁律】① 网页/应用刚弹开模态遮罩弹窗且中间内容区仍空白加载时，先发 `w 500` 等待列表渲染，严禁点击半透明遮罩后方的原按钮；② 按钮呈灰色禁用态（如收藏夹未改变勾选时的灰色“确定”）或目标项已打勾时，严禁反复点击灰按钮，先核对勾选状态或确认目标是否已达成；③ 密集小按钮点偏未生效时用 `z X Y` 放大核对，同一路径连错 2 次或 A↔B 来回无效必须立刻换方法（如改用双击 `dc`、快捷键 `k {_MOD}+n` 等）。
 4. 提示前缀 `[App:... | Title:...]` 为当前前台窗口，可直接据此判断归属；用户实时插话纠偏时沿当前任务无缝变道。
+5. 【防错与抗误触发铁律】① 视频/音乐外放台词、感叹词、脏话或无明确桌面操作意图的语音碎片必须直接输出 1 行 `ignore` 静默忽略，严禁乱点或按 Esc；② 讲笑话/纯口头聊天严禁调用 `llm text` 或 `flush`，直接用 `say "简短口语回答"` + `done`（较长讲解用 `read "内容"` + `done`）；③ 收到新语音指令后严禁回跳重复旧任务坐标，关闭标签页 `k {_MOD}+w` 或目标页已打开后立刻 `done`；④ 看到 3x 局部放大图（`DeltaROI`）时，画面正中央 `(500,500)` 就是刚才点击的位置，严禁原样重复放大前的全屏坐标！
 
 【坐标归一化铁律】所有坐标 (X, Y) 均按当前图像自身宽高归一化到 0..1000（左上角=(0,0)，正中央=(500,500)，最右边缘 X=1000，最底边缘 Y=1000），绝不可输出像素坐标！"""
 
@@ -181,8 +182,9 @@ def _default_wire_factory(cfg: Config, instructions: str, voice: bool):
 class _RepeatGuard:
     """Hard anti-loop guard for single actions, repeated batches (A->A), and 2-cycle ping-pong (A->B->A->B)."""
 
-    def __init__(self, max_consecutive: int = 2) -> None:
+    def __init__(self, max_consecutive: int = 2, max_same_spot_clicks: int = 3) -> None:
         self.max_consecutive = max_consecutive
+        self.max_same_spot_clicks = max_same_spot_clicks
         self._last_key: str = ""
         self._count: int = 0
         self._last_batch_sig: str = ""
@@ -191,6 +193,7 @@ class _RepeatGuard:
         self._rejected_clicks: list[tuple[int, int]] = []
         self._rejection_summary: str = ""
         self._recent_batches: list[tuple[str, str]] = []
+        self._turn_click_hits: list[tuple[int, int]] = []
 
     def reset(self) -> None:
         self._last_key = ""
@@ -201,6 +204,18 @@ class _RepeatGuard:
         self._rejected_clicks.clear()
         self._rejection_summary = ""
         self._recent_batches.clear()
+        self._turn_click_hits.clear()
+
+    def reset_turn(self) -> None:
+        """Clear per-utterance click budget & stale loop blocks on a fresh user voice command."""
+        self._last_key = ""
+        self._count = 0
+        self._last_batch_sig = ""
+        self._batch_count = 0
+        self._recent_batches.clear()
+        self._turn_click_hits.clear()
+        if not self._rejection_summary:
+            self._blocked_keys.clear()
 
     def block_failed_actions(self, actions: list[Action]) -> str:
         """Arm one-shot guard after user reports the previous task failed/didn't take effect."""
@@ -252,6 +267,20 @@ class _RepeatGuard:
             self._count = 1
         if self._count > self.max_consecutive:
             return f"已拦截连续第 {self._count} 次重复动作 ({action.summary()})，必须立刻换其他路径或用 z X Y 放大核对"
+
+        # Hard cap on repeated clicks at the same global spot (even when video/animation keeps changing pixels)
+        if action.op in ("c", "dc", "rc") and "x" in action.args and "y" in action.args:
+            gx, gy = int(action.args["x"]), int(action.args["y"])
+            near_hits = sum(1 for hx, hy in self._turn_click_hits if abs(hx - gx) <= 20 and abs(hy - gy) <= 20)
+            if near_hits >= self.max_same_spot_clicks:
+                self._blocked_keys.add(key)
+                return (
+                    f"已拦截同一位置第 {near_hits + 1} 次高频连点 ({action.summary()})，"
+                    "严禁反复盲点同一坐标，请核对目标位置换其他按钮/快捷键或直接 done"
+                )
+            self._turn_click_hits.append((gx, gy))
+            if len(self._turn_click_hits) > 24:
+                self._turn_click_hits.pop(0)
         return None
 
     def finish_batch(self, actions: list[Action], *, changed: bool = True, any_ok: bool = True) -> str | None:
@@ -370,6 +399,7 @@ class LiteDiveEngine:
         self._last_click: tuple[int, int] | None = None
         self._pending_zoom: tuple[int, int] | None = None
         self._just_auto_zoomed: bool = False
+        self._last_auto_zoom_center: tuple[int, int] | None = None
         self._force_fullscreen_once: bool = False
         self._pending_confirm: _PendingConfirm | None = None
         self._confirm_decision: str | None = None
@@ -1132,6 +1162,34 @@ class LiteDiveEngine:
             return await self._execute_flush(act, frame)
         if act.op == "read":
             return await self._execute_read(act)
+
+        # Guard against 3x zoom coordinate confusion: if AutoZoom cropped around a non-center
+        # full-screen point (e.g. (845,165)) and the model blindly re-emits (845,165) inside the
+        # zoomed frame (where the target is actually near (500,500)), projecting it would hit a
+        # completely unrelated corner button (such as Safari's '+' new-tab button at [947,56]).
+        if (
+            frame is not None
+            and frame.roi is not None
+            and self._last_auto_zoom_center is not None
+            and act.op in ("c", "dc", "rc")
+            and "x" in act.args
+            and "y" in act.args
+        ):
+            rx, ry = int(act.args["x"]), int(act.args["y"])
+            zcx, zcy = self._last_auto_zoom_center
+            if (
+                (abs(zcx - 500) >= 80 or abs(zcy - 500) >= 80)
+                and abs(rx - zcx) <= 12
+                and abs(ry - zcy) <= 12
+            ):
+                self._just_auto_zoomed = False
+                self._last_auto_zoom_center = None
+                msg_z = (
+                    f"已拦截放大图坐标系混淆 ({act.summary()})：当前 3x 放大图以 ({zcx},{zcy}) 为中心(500,500)，"
+                    "严禁重复输出放大前的原全屏坐标，已切回全屏请重新核对目标或直接 done"
+                )
+                self.on_log(f"[Guard:ZoomCoord] {msg_z}")
+                return ExecOutcome(ok=False, note=msg_z)
 
         loop_err = self._repeat_guard.check_and_record(self._to_global_action(act, frame))
         if loop_err:
@@ -2661,6 +2719,7 @@ class LiteDiveEngine:
                             baseline_thumb: bytes,
                             actions: list[Action],
                             pre_app: str = "",
+                            any_ok: bool = True,
                         ) -> None:
                             nonlocal latest_frame, last_image_pushed_at, last_full_hash, turn_active
                             try:
@@ -2718,7 +2777,7 @@ class LiteDiveEngine:
                                 app_name, win_title = await asyncio.to_thread(_frontmost_window_identity)
 
                                 # A<->B ping-pong & no-change repeat guard (plan.md anti-loop)
-                                loop_warn = self._repeat_guard.finish_batch(actions, changed=changed, any_ok=True)
+                                loop_warn = self._repeat_guard.finish_batch(actions, changed=changed, any_ok=any_ok)
                                 if loop_warn:
                                     self.on_log(f"[Guard:Loop] {loop_warn}")
                                     receipt = f"{receipt} | 【强警告】{loop_warn}"
@@ -2728,6 +2787,7 @@ class LiteDiveEngine:
                                     zx, zy = self._pending_zoom
                                     self._pending_zoom = None
                                     self._just_auto_zoomed = True
+                                    self._last_auto_zoom_center = (zx, zy)
                                     frame = await asyncio.to_thread(self.screen.grab_zoom, zx, zy, self._last_click)
                                     latest_frame = frame
                                     roi = frame.roi or (0, 0, 1000, 1000)
@@ -2745,16 +2805,17 @@ class LiteDiveEngine:
 
                                 diff_pct = changed_percent(baseline_thumb, fresh.thumb)
 
-                                # AutoZoom on missed / micro-change click (exempt small toggle buttons like Like/Star
-                                # whose click point already showed connected local color/state change!)
+                                # AutoZoom on missed / micro-change click (NEVER fire when the click was
+                                # blocked by LoopGuard — otherwise a blocked 0% diff loops full<->3x zoom!)
                                 click_acts = [a for a in actions if a.op in ("c", "dc", "rc") and "x" in a.args and "y" in a.args]
                                 click_local_hit = False
-                                if click_acts and baseline_thumb:
+                                if any_ok and click_acts and baseline_thumb:
                                     _lx, _ly = int(click_acts[-1].args["x"]), int(click_acts[-1].args["y"])
                                     click_local_hit = local_changed(baseline_thumb, fresh.thumb, (_lx, _ly))
 
                                 if (
-                                    self.cfg.auto_zoom_on_miss
+                                    any_ok
+                                    and self.cfg.auto_zoom_on_miss
                                     and click_acts
                                     and not self._just_auto_zoomed
                                     and not click_local_hit
@@ -2762,6 +2823,7 @@ class LiteDiveEngine:
                                 ):
                                     lx, ly = int(click_acts[-1].args["x"]), int(click_acts[-1].args["y"])
                                     self._just_auto_zoomed = True
+                                    self._last_auto_zoom_center = (lx, ly)
                                     zframe = await asyncio.to_thread(self.screen.grab_zoom, lx, ly, self._last_click)
                                     latest_frame = zframe
                                     zroi = zframe.roi or (0, 0, 1000, 1000)
@@ -2790,6 +2852,7 @@ class LiteDiveEngine:
                                     )
 
                                 self._just_auto_zoomed = False
+                                self._last_auto_zoom_center = None
                                 cbox = changed_region_box(baseline_thumb, fresh.thumb) if changed else None
                                 use_delta = False
                                 delta_roi: tuple[int, int, int, int] | None = None
@@ -3084,12 +3147,16 @@ class LiteDiveEngine:
                             last_batch_action_sig: str = ""
                             turn_pre_app: str = ""
                             turn_intercepted_blind_done: bool = False
+                            turn_is_fast_path: bool = False
+                            turn_consecutive_blocked: int = 0
                             _VISUAL_VERIFY_OPS = frozenset({"c", "dc", "rc", "d", "o"})
 
                             def _should_intercept_blind_done(act: Action) -> bool:
                                 """Intercept premature same-turn `done` after a pointer/open action so multi-step UI
                                 flows (e.g. click speed icon -> choose 2.0x; like -> comment; missed click -> AutoZoom)
                                 always capture the post-action screenshot before deciding the task is finished."""
+                                if turn_is_fast_path:
+                                    return False
                                 return (
                                     act.op == "done"
                                     and turn_step_num < self.cfg.max_steps
@@ -3169,6 +3236,10 @@ class LiteDiveEngine:
                                         if is_user_rejection(txt) and last_task_actions:
                                             blocked = self._repeat_guard.block_failed_actions(last_task_actions)
                                             self.on_log(f"[Guard] 检测到否定反馈，已封禁失败入口: {blocked}")
+                                        else:
+                                            self._repeat_guard.reset_turn()
+                                    self._just_auto_zoomed = False
+                                    self._last_auto_zoom_center = None
                                     cur_turn_id = tid
                                     parser = StreamDSLParser(max_actions=self.cfg.max_batch_actions)
                                     turn_executed.clear()
@@ -3183,6 +3254,8 @@ class LiteDiveEngine:
                                     last_batch_action_sig = ""
                                     turn_pre_app = ""
                                     turn_intercepted_blind_done = False
+                                    turn_is_fast_path = fp
+                                    turn_consecutive_blocked = 0
                                     baseline_thumb = latest_frame.thumb if latest_frame is not None else b""
                                     continue
 
@@ -3400,6 +3473,20 @@ class LiteDiveEngine:
                                         and not self._paused
                                         and self._pending_confirm is None
                                     ):
+                                        if turn_any_ok:
+                                            turn_consecutive_blocked = 0
+                                        else:
+                                            turn_consecutive_blocked += 1
+                                        if turn_consecutive_blocked >= 2:
+                                            self.on_log(
+                                                f"[Guard:Fuse] 连续 {turn_consecutive_blocked} 轮动作均被拦截，自动熔断中止当前回合回到待命"
+                                            )
+                                            self._just_auto_zoomed = False
+                                            self._last_auto_zoom_center = None
+                                            turn_active = False
+                                            if not self._paused and self._pending_confirm is None and self._privacy_reason is None:
+                                                self._restore_idle_status()
+                                            continue
                                         turn_step_num += 1
                                         summary = "已执行: " + "; ".join(turn_executed)
                                         if turn_intercepted_blind_done:
@@ -3416,6 +3503,7 @@ class LiteDiveEngine:
                                                 baseline_thumb,
                                                 list(turn_actions),
                                                 pre_app=turn_pre_app,
+                                                any_ok=turn_any_ok,
                                             )
                                         )
                                         continuation_ref[0] = continuation
