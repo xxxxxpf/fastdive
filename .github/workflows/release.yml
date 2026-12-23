@@ -7,16 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional tag name if publishing manually (leave empty to build artifacts only)"
+        description: "Release tag to publish (e.g. v1.0.0)"
+        required: false
+        default: ""
+      publish_run_id:
+        description: "Optional existing workflow run ID to publish its built artifacts directly"
         required: false
         default: ""
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-macos:
     name: Build macOS (Apple Silicon .dmg)
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -50,6 +56,7 @@ jobs:
 
   build-windows:
     name: Build Windows (x64 Installer & Portable Zip)
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -93,14 +100,28 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build-macos, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && (
+        (startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success'))
+        || (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '' && inputs.release_tag != '')
+      )
     runs-on: ubuntu-latest
     steps:
-      - name: Download all built artifacts
+      - name: Download built artifacts from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Download built artifacts from specified run
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-assets
+          gh run download "${{ inputs.publish_run_id }}" --repo "${{ github.repository }}" -D release-assets-raw
+          find release-assets-raw -type f -exec mv -v {} release-assets/ \;
 
       - name: List release files
         run: ls -lh release-assets/
@@ -108,6 +129,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           files: release-assets/*
           body: |
