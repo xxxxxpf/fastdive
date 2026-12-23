@@ -601,8 +601,35 @@ async def _async_main(args: argparse.Namespace, log: SessionLogger) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    raw_argv = [a for a in (sys.argv[1:] if argv is None else argv) if not a.startswith("-psn_")]
     # Internal subprocess entrypoints for PyInstaller/Nuitka frozen desktop apps
+    if "--internal-selftest" in raw_argv:
+        import certifi
+        import numpy
+        import PIL
+        import PIL.Image
+        import PIL.ImageDraw
+        import PIL.JpegImagePlugin
+        import sounddevice
+        import websockets
+        from PySide6 import QtCore, QtGui, QtWidgets
+
+        assert certifi.where() and PIL.__version__ and numpy.__version__ and websockets.__version__
+        assert sounddevice and QtCore and QtGui and QtWidgets
+        if sys.platform == "darwin":
+            import AppKit
+            import CoreMedia
+            import Quartz
+            import ScreenCaptureKit
+
+            assert AppKit and CoreMedia and Quartz and ScreenCaptureKit
+        elif sys.platform == "win32":
+            import dxcam
+
+            assert dxcam
+        if sys.stdout is not None:
+            print("LITEDIVE_FROZEN_SELFTEST_OK", flush=True)
+        return 0
     if "--internal-hud" in raw_argv:
         from .hud import _run_hud_process
 

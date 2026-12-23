@@ -24,8 +24,8 @@ env_file = ROOT_DIR / ".env"
 if env_file.is_file():
     datas.append((str(env_file), "."))
 
-# Collect sounddevice PortAudio shared libs safely
-for pkg in ("_sounddevice_data", "sounddevice"):
+# Collect sounddevice PortAudio, Pillow imaging codecs, and certifi CA bundle safely
+for pkg in ("_sounddevice_data", "sounddevice", "PIL", "certifi"):
     try:
         datas += collect_data_files(pkg)
         binaries += collect_dynamic_libs(pkg)
@@ -42,7 +42,19 @@ hiddenimports = [
     "litedive.speaker",
     "litedive.usage",
     "litedive.prefs",
+    "PIL",
+    "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.JpegImagePlugin",
+    "PIL.PngImagePlugin",
     "PIL._imaging",
+    "websockets",
+    "websockets.asyncio",
+    "websockets.asyncio.client",
+    "websockets.exceptions",
+    "sounddevice",
+    "_cffi_backend",
+    "certifi",
 ]
 
 if IS_MAC:

@@ -32,10 +32,15 @@ if [[ -f "${PNG_SRC}" ]] && command -v iconutil >/dev/null 2>&1 && command -v si
 fi
 
 # 2. Build slim LiteDive.app
+echo "[Build] Verifying build environment dependencies..."
+python -c "import PIL, PIL.Image, PIL.JpegImagePlugin, websockets, sounddevice, certifi, numpy, PySide6.QtWidgets; print('[Build] Deps OK: Pillow', PIL.__version__)"
+
 echo "[Build] Running PyInstaller (slim Pillow + trimmed PySide6)..."
 pyinstaller --noconfirm --clean packaging/LiteDive.spec
 
 APP_PATH="${ROOT_DIR}/dist/LiteDive.app"
+echo "[Build] Running frozen binary self-test..."
+"${APP_PATH}/Contents/MacOS/LiteDive" --internal-selftest
 echo "[Build] Built: ${APP_PATH}"
 du -sh "${APP_PATH}"
 

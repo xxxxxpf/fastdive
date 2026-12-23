@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
+from PIL import Image, ImageDraw, JpegImagePlugin  # noqa: F401 (also ensures PyInstaller bundles Pillow & JPEG codec)
 
 THUMB_SIZE = (640, 400)
 _LEGACY_THUMB_SIZE = (96, 60)

@@ -14,10 +14,17 @@ try {
     pip install pyinstaller
 }
 
+Write-Host "[Build] Verifying build environment dependencies..."
+python -c "import PIL, PIL.Image, PIL.JpegImagePlugin, websockets, sounddevice, certifi, numpy, PySide6.QtWidgets, dxcam; print('[Build] Deps OK: Pillow', PIL.__version__)"
+
 Write-Host "[Build] Running PyInstaller (slim Pillow + trimmed PySide6)..."
 pyinstaller --noconfirm --clean packaging/LiteDive.spec
 
 $OutDir = Join-Path $RootDir "dist\LiteDive"
+Write-Host "[Build] Running frozen binary self-test..."
+$ExePath = Join-Path $OutDir "LiteDive.exe"
+& $ExePath --internal-selftest
+if ($LASTEXITCODE -ne 0) { throw "Frozen binary self-test failed with exit code $LASTEXITCODE" }
 $SizeMB = [math]::Round(((Get-ChildItem -Recurse $OutDir | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
 Write-Host "[Build] Built: $OutDir ($SizeMB MB)"
 
