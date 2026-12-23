@@ -48,13 +48,14 @@ if curl -sf --max-time 2 http://127.0.0.1:30000/v1/models >/dev/null 2>&1; then
 else
   echo "[Launch] Starting Qwen4-35B-A3B-NVFP4 on :30000..."
   SGLANG_VLM_CACHE_SIZE_MB=2048 \
+  SGLANG_FAST_IMAGE_PROCESSOR_DEVICE=cpu \
   nohup "${GGA_PY}" -m sglang.launch_server \
     --model-path "${REPO_ROOT}/model/Qwen4-35B-A3B-NVFP4" \
     --served-model-name qwen4-35b-a3b \
     --host 0.0.0.0 \
     --port 30000 \
     --trust-remote-code \
-    --mem-fraction-static 0.78 \
+    --mem-fraction-static 0.72 \
     --context-length 32768 \
     --chunked-prefill-size 2048 \
     --reasoning-parser qwen4 \
